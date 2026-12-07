@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from math import isfinite
 from pathlib import Path
 from time import monotonic, sleep
@@ -31,6 +31,8 @@ from sequoia_x.data.providers.base import (
 )
 
 logger = get_logger(__name__)
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+A_SHARE_CLOSE = time(15)
 
 _CREATE_DAILY = """
 CREATE TABLE IF NOT EXISTS stock_daily (
@@ -67,7 +69,14 @@ ON CONFLICT (symbol, date) DO UPDATE SET
 
 
 def shanghai_today() -> date:
-    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    return datetime.now(SHANGHAI).date()
+
+
+def _tickflow_backfill_end() -> date:
+    now = datetime.now(SHANGHAI)
+    if now.time() < A_SHARE_CLOSE:
+        return now.date() - timedelta(days=1)
+    return now.date()
 
 
 class DataEngine:
@@ -413,7 +422,10 @@ class DataEngine:
         return written
 
     def backfill(self, symbols: list[str] | None = None, day: date | None = None) -> int:
-        end_date = day if day is not None else shanghai_today()
+        if day is None:
+            end_date = _tickflow_backfill_end() if self.source == "tickflow" else shanghai_today()
+        else:
+            end_date = day
         instruments = self._retry(self._get_instruments)
         if symbols is not None:
             wanted = set(symbols)

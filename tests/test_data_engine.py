@@ -2,7 +2,7 @@
 
 import sqlite3
 import tempfile
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -95,6 +95,46 @@ def test_partial_sync_keeps_existing_bars(tmp_path) -> None:
 
     assert engine.sync_today_bulk(target) == 1
     assert engine.get_local_symbols() == ["000001", "000002"]
+
+
+@pytest.mark.parametrize(("hour", "explicit_day"), [(2, None), (15, None), (2, date(2026, 12, 8))])
+def test_tickflow_backfill_before_close_defaults_to_previous_day(
+    tmp_path, monkeypatch, hour, explicit_day,
+) -> None:
+    today = date(2026, 12, 8)
+    previous_day = date(2026, 12, 7)
+    stock = Instrument("000001", "SZ", "平安银行")
+    ipo = Instrument("301661", "SZ", "猎奇智能", listed_on=today)
+
+    class ShanghaiClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 8, hour, 22, tzinfo=tz)
+
+    class Source:
+        def list_instruments(self):
+            return [stock, ipo]
+
+        def iter_daily_bars(self, requests, end_date):
+            if end_date == previous_day:
+                assert [item.instrument for item in requests] == [stock]
+            yield [DailyBar(stock.symbol, previous_day, 10, 10, 10, 10, 1, 10)]
+
+        def trading_days(self, start, end):
+            return {today}
+
+    monkeypatch.setattr("sequoia_x.data.engine.datetime", ShanghaiClock)
+    settings = Settings(
+        _env_file=None, data_provider="tickflow", db_path=str(tmp_path / "data.db"),
+        start_date=str(previous_day), feishu_webhook_url="",
+    )
+    engine = DataEngine(settings, provider=Source())
+    if explicit_day is None and hour == 2:
+        assert engine.backfill() == 1
+        assert engine.backfill() == 0
+    else:
+        with pytest.raises(ProviderError, match="回填未取到完整行情"):
+            engine.backfill(day=explicit_day)
 
 
 @pytest.mark.parametrize("open_day", [True, False])

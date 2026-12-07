@@ -27,6 +27,8 @@ from .base import (
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DAY = timedelta(days=1)
 IPO_DATA_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+# TickFlow's native backward series for this security carries a negative pre-listing factor.
+_BACKWARD_ANCHORS = {("920427", "BJ"): date(2021, 2, 5)}
 
 logger = get_logger(__name__)
 
@@ -267,7 +269,30 @@ class TickFlowProvider:
     def iter_daily_bars(
         self, requests: list[BarRequest], end_date: date
     ) -> Iterator[list[DailyBar]]:
-        yield from self._bars(requests, end_date, "backward")
+        regular = []
+        for request in requests:
+            stock = request.instrument
+            anchor_day = _BACKWARD_ANCHORS.get((stock.symbol, stock.exchange))
+            if anchor_day is None:
+                regular.append(request)
+                continue
+            anchor = [BarRequest(stock, anchor_day)]
+            raw, forward = (
+                [row.close for batch in self._bars(anchor, anchor_day, mode) for row in batch]
+                for mode in ("none", "forward")
+            )
+            if any(len(prices) != 1 or not math.isfinite(prices[0]) or prices[0] <= 0
+                   for prices in (raw, forward)):
+                raise ProviderRetriesExhausted(f"TickFlow {stock.symbol} 复权基准价格无效")
+            factor = raw[0] / forward[0]
+            # A fresh ratio keeps the listing-day basis when forward prices are rebased.
+            for batch in self._bars([request], end_date, "forward"):
+                yield [
+                    replace(row, open=row.open * factor, high=row.high * factor,
+                            low=row.low * factor, close=row.close * factor)
+                    for row in batch
+                ]
+        yield from self._bars(regular, end_date, "backward")
 
     def get_circulating_market_caps(
         self, instruments: list[Instrument], trade_date: date

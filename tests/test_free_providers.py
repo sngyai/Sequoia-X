@@ -170,6 +170,27 @@ def test_tickflow_back_adjusted_bars_shanghai_day_and_share_volume():
     assert args["end_time"] == SHANGHAI_MIDNIGHT + 86400000 - 1
 
 
+@pytest.mark.parametrize("anchor_forward", [5.0, 2.5])
+def test_tickflow_corrects_huawei_design_back_adjustment_on_a_fixed_basis(anchor_forward):
+    stock = Instrument("920427", "BJ", "华维设计", date(2021, 2, 5))
+
+    def reply(symbols, *, adjust, start_time, **params):
+        assert symbols == ["920427.BJ"]
+        if start_time == SHANGHAI_MIDNIGHT:
+            close = {"backward": -30, "forward": 2 * anchor_forward, "none": 12}[adjust]
+            return {symbols[0]: compact_bar(close=close)}
+        table = compact_bar(close=anchor_forward if adjust == "forward" else 10)
+        table["timestamp"] = [start_time]
+        return {symbols[0]: table}
+
+    client = Mock()
+    client.klines.batch.side_effect = reply
+    provider = TickFlowProvider(client=client)
+    batches = provider.iter_daily_bars([BarRequest(stock, DAY)], DAY)
+    [bar] = [bar for batch in batches for bar in batch]
+    assert (bar.close, bar.volume, bar.amount) == (20, 2100, 34567.8)
+
+
 def test_tickflow_partial_response_retries_only_missing_symbol():
     client = Mock()
     client.klines.batch.side_effect = [{"600000.SH": compact_bar()}, {"920002.BJ": compact_bar()}]

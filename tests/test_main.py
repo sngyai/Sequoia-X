@@ -167,7 +167,7 @@ def test_default_backfill_uses_tickflow_without_touching_the_baostock_db(tmp_pat
     monkeypatch.setattr(main_module, "load_dotenv", lambda: False)
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
     monkeypatch.setattr(main_module, "find_spec", lambda name: object())
-    monkeypatch.setattr("sequoia_x.data.engine.shanghai_today", lambda: DAY)
+    monkeypatch.setattr("sequoia_x.data.engine._tickflow_backfill_end", lambda: DAY)
 
     with patch("sequoia_x.data.engine.create_provider", return_value=fake_tickflow) as construct:
         main_module.main()
