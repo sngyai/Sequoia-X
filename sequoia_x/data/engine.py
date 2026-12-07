@@ -31,6 +31,27 @@ CREATE INDEX IF NOT EXISTS idx_symbol_date ON stock_daily (symbol, date);
 """
 
 
+class _BackfillSocket:
+    """阻止 baostock 在 EOF 后空转，并保留被库吞掉的接收错误。"""
+
+    def __init__(self, connection):
+        self._connection = connection
+        self.receive_error: OSError | None = None
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def recv(self, size: int) -> bytes:
+        try:
+            data = self._connection.recv(size)
+            if not data:
+                raise ConnectionError("baostock 行情连接已被对端关闭")
+            return data
+        except OSError as exc:
+            self.receive_error = exc
+            raise
+
+
 def _bs_fetch_batch(tasks: list) -> list:
     """多进程 worker：独立 login，批量拉取 baostock 数据。"""
     import baostock as bs
@@ -156,29 +177,50 @@ class DataEngine:
         return count
 
     def backfill(self, symbols: list[str]) -> None:
-        """通过 baostock 批量回填历史日 K 线数据（后复权）。
+        """通过 baostock 回填历史日 K 线，支持断点续传。
 
-        容错机制：
-        - 单只股票失败自动重试 3 次，间隔递增（2s/4s/8s）
-        - 每 200 只股票自动重连 baostock（防止长连接超时）
-        - 已入库的自动 skip，中断后可重跑续传
+        行情读取超时为 60 秒；单只股票最多尝试 3 次，失败后等待 2s/4s。
+        断连立即退出接收，出错后丢弃旧连接，每 200 只定期重连，每 50 只输出进度。
         """
         import time
         from datetime import date, timedelta
 
         import baostock as bs
+        from baostock.common import context
 
         today_str = date.today().strftime("%Y-%m-%d")
         max_retries = 3
-        reconnect_interval = 200  # 每处理 N 只股票重连一次
+        reconnect_interval = 200
+        read_timeout = 60.0
 
-        def _login():
-            lg = bs.login()
-            if lg.error_code != "0":
-                logger.error(f"baostock 登录失败: {lg.error_msg}")
+        def _close_connection() -> None:
+            # 超时后的连接可能残留半包，不能再用它发送 logout。
+            connection = getattr(context, "default_socket", None)
+            context.default_socket = None
+            if connection is not None:
+                try:
+                    connection.close()
+                except OSError as exc:
+                    logger.warning(f"关闭 baostock 连接失败: {exc}")
+
+        def _login() -> bool:
+            _close_connection()
+            try:
+                lg = bs.login()
+                if lg.error_code != "0":
+                    raise RuntimeError(lg.error_msg)
+                context.default_socket.settimeout(read_timeout)
+                context.default_socket = _BackfillSocket(context.default_socket)
+                return True
+            except Exception as exc:
+                _close_connection()
+                logger.error(f"baostock 登录失败: {exc}")
                 return False
-            return True
 
+        logger.info(
+            f"开始回填，共 {len(symbols)} 只股票，行情读取超时 {read_timeout:g}s，"
+            "每 50 只输出进度"
+        )
         if not _login():
             return
 
@@ -189,20 +231,20 @@ class DataEngine:
 
         try:
             for i, symbol in enumerate(symbols):
+                if i and i % 50 == 0:
+                    logger.info(
+                        f"已处理 {i}/{len(symbols)}，"
+                        f"成功 {success} 跳过 {skipped} 失败 {failed}"
+                    )
+
                 last_date = self._get_last_date(symbol)
                 if last_date and last_date >= today_str:
                     skipped += 1
-                    if (i + 1) % 500 == 0:
-                        logger.info(
-                            f"已处理 {i + 1}/{len(symbols)}，"
-                            f"成功 {success} 跳过 {skipped} 失败 {failed}"
-                        )
                     continue
 
-                # 定期重连，防止长连接超时
                 since_reconnect += 1
                 if since_reconnect >= reconnect_interval:
-                    bs.logout()
+                    _close_connection()
                     time.sleep(1)
                     if not _login():
                         logger.error("重连失败，终止回填")
@@ -214,12 +256,13 @@ class DataEngine:
                     start = (date.fromisoformat(last_date) + timedelta(days=1)).strftime("%Y-%m-%d")
 
                 bs_code = self._to_baostock_code(symbol)
-
-                # 带重试的查询
                 rows = []
                 query_ok = False
                 for attempt in range(max_retries):
                     try:
+                        if context.default_socket is None and not _login():
+                            raise RuntimeError("baostock 重连登录失败")
+                        connection = context.default_socket
                         rs = bs.query_history_k_data_plus(
                             bs_code,
                             "date,open,high,low,close,volume,amount",
@@ -235,20 +278,22 @@ class DataEngine:
                         rows = []
                         while rs.next():
                             rows.append(rs.get_row_data())
+                        # baostock 分页失败可能只返回 False，不更新 error_code。
+                        if connection.receive_error is not None:
+                            raise connection.receive_error
+                        if rs.error_code != "0":
+                            raise RuntimeError(rs.error_msg)
                         query_ok = True
                         break
 
                     except Exception as exc:
+                        _close_connection()
                         if attempt < max_retries - 1:
                             wait = 2 ** (attempt + 1)
                             logger.warning(
                                 f"[{symbol}] 第{attempt + 1}次失败: {exc}，{wait}s 后重试"
                             )
                             time.sleep(wait)
-                            # 重连 baostock
-                            bs.logout()
-                            time.sleep(1)
-                            _login()
                         else:
                             logger.warning(f"[{symbol}] {max_retries}次重试均失败，跳过")
 
@@ -285,15 +330,13 @@ class DataEngine:
 
                 success += 1
 
-                if (i + 1) % 500 == 0:
-                    logger.info(
-                        f"已处理 {i + 1}/{len(symbols)}，"
-                        f"成功 {success} 跳过 {skipped} 失败 {failed}"
-                    )
-
         finally:
-            bs.logout()
+            _close_connection()
 
+        logger.info(
+            f"已处理 {len(symbols)}/{len(symbols)}，"
+            f"成功 {success} 跳过 {skipped} 失败 {failed}"
+        )
         logger.info(f"回填完成 — 成功: {success} | 跳过: {skipped} | 失败: {failed}")
 
     # ── 股票列表 ──
