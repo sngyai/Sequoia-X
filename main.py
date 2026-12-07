@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 
 from sequoia_x.core.config import DATA_PROVIDERS, Settings, get_settings
 from sequoia_x.core.logger import get_logger
-from sequoia_x.data.engine import DataEngine, shanghai_today
+from sequoia_x.data.engine import DataEngine
 from sequoia_x.data.providers.base import ProviderError
 from sequoia_x.data.selection import select_daily_engine
 from sequoia_x.notify.feishu import FeishuNotifier
@@ -33,11 +33,10 @@ def _notify(strategy: BaseStrategy, notifier: FeishuNotifier) -> None:
 
 
 def _run_daily(settings: Settings) -> None:
-    target = shanghai_today()
     engine = None
     market_error = None
     try:
-        engine = select_daily_engine(settings, target)
+        engine = select_daily_engine(settings)
     except ProviderError as exc:
         market_error = exc
 
@@ -89,7 +88,7 @@ def main() -> None:
             logger.info("Sequoia-X V2 回填模式运行完成，写入 %d 条行情", count)
             return
         if args.sync_only:
-            select_daily_engine(settings, shanghai_today(), only=source)
+            select_daily_engine(settings, only=source)
             return
 
         _run_daily(settings)

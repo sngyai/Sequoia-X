@@ -1,5 +1,5 @@
-from datetime import date, timedelta
 import sqlite3
+from datetime import date, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -143,6 +143,70 @@ def test_auxiliary_calendar_failure_does_not_discard_valid_quotes(monkeypatch) -
     assert events == ["tickflow"]
 
 
+@pytest.mark.parametrize(
+    ("now", "published"),
+    [
+        (datetime(2026, 12, 8, 2, 47), date(2026, 12, 7)),
+        (datetime(2026, 12, 7, 14, 59), date(2026, 12, 4)),
+        (datetime(2026, 10, 8, 9), date(2026, 9, 30)),
+    ],
+)
+def test_automatic_selection_before_close_uses_last_session(monkeypatch, now, published):
+    class Market(FakeEngine):
+        def trading_days(self, start, end):
+            return {day for day in (published, now.date()) if start <= day <= end}
+
+        def sync_today_bulk(self, day, *, deadline):
+            self.events.append(day)
+            return 1
+
+    class ShanghaiClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.replace(tzinfo=tz)
+
+    engine = Market("baostock", [])
+    monkeypatch.setattr("sequoia_x.data.engine.datetime", ShanghaiClock)
+    monkeypatch.setattr("sequoia_x.data.selection.DataEngine", lambda *_: engine)
+    settings = Settings(_env_file=None, data_provider="baostock", feishu_webhook_url="")
+
+    assert select_daily_engine(settings) is engine
+    assert engine.events == [published]
+
+
+def test_automatic_selection_after_close_keeps_today_when_quotes_missing(monkeypatch):
+    class ShanghaiClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 8, 15, 0, tzinfo=tz)
+
+    class Market(FakeEngine):
+        def sync_today_bulk(self, day, *, deadline):
+            assert day == date(2026, 12, 8)
+            raise ProviderError("没有当日行情")
+
+    monkeypatch.setattr("sequoia_x.data.engine.datetime", ShanghaiClock)
+    monkeypatch.setattr("sequoia_x.data.selection.DataEngine", lambda *_: Market("baostock", []))
+    settings = Settings(_env_file=None, data_provider="baostock", feishu_webhook_url="")
+
+    with pytest.raises(ProviderError, match="2026-12-08.*没有当日行情"):
+        select_daily_engine(settings)
+
+
+@pytest.mark.parametrize("closed", [date(2026, 10, 7), date(2026, 12, 12)])
+def test_automatic_selection_after_close_skips_closed_day(monkeypatch, closed):
+    engine = FakeEngine("baostock", [], open_day=False)
+    monkeypatch.setattr(
+        "sequoia_x.data.selection.shanghai_now",
+        lambda: datetime.combine(closed, datetime.min.time()).replace(hour=19),
+    )
+    monkeypatch.setattr("sequoia_x.data.selection.DataEngine", lambda *_: engine)
+    settings = Settings(_env_file=None, data_provider="baostock", feishu_webhook_url="")
+
+    assert select_daily_engine(settings) is None
+    assert engine.events == []
+
+
 @pytest.mark.parametrize("source", ["baostock", "akshare", "tushare", "tickflow"])
 def test_all_sources_reach_the_same_strategy_and_card_path(tmp_path, monkeypatch, source) -> None:
     import main
@@ -171,8 +235,13 @@ def test_all_sources_reach_the_same_strategy_and_card_path(tmp_path, monkeypatch
     def capture(notifier, *, symbols, strategy_name, webhook_key):
         cards.append(notifier._build_card(symbols, strategy_name))
 
+    class ShanghaiClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 8, 2, 47, tzinfo=tz)
+
     monkeypatch.setattr("sequoia_x.data.selection.DataEngine", lambda *_: engine)
-    monkeypatch.setattr(main, "shanghai_today", lambda: DAY)
+    monkeypatch.setattr("sequoia_x.data.engine.datetime", ShanghaiClock)
     monkeypatch.setattr(main.PrivatePlacementStrategy, "run", lambda self: [])
     monkeypatch.setattr(main.FeishuNotifier, "send", capture)
 
@@ -180,5 +249,6 @@ def test_all_sources_reach_the_same_strategy_and_card_path(tmp_path, monkeypatch
 
     assert len(cards) == 1
     elements = cards[0]["card"]["elements"]
+    assert "2026-12-07" in elements[0]["text"]["content"]
     assert f"**行情源：** {source}" in elements[0]["text"]["content"]
     assert "[平安银行]" in elements[-1]["text"]["content"]

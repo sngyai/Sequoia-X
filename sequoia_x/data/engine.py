@@ -68,12 +68,16 @@ ON CONFLICT (symbol, date) DO UPDATE SET
 """
 
 
+def shanghai_now() -> datetime:
+    return datetime.now(SHANGHAI)
+
+
 def shanghai_today() -> date:
-    return datetime.now(SHANGHAI).date()
+    return shanghai_now().date()
 
 
 def _tickflow_backfill_end() -> date:
-    now = datetime.now(SHANGHAI)
+    now = shanghai_now()
     if now.time() < A_SHARE_CLOSE:
         return now.date() - timedelta(days=1)
     return now.date()

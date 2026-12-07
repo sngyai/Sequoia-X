@@ -143,6 +143,20 @@ def test_backfill_partial_failure_keeps_successful_rows(backfill_cli):
     assert "回填模式运行完成" not in str(logger.info.call_args_list)
 
 
+def test_sync_only_uses_automatic_target_for_requested_provider(monkeypatch):
+    settings = Settings(_env_file=None, feishu_webhook_url="")
+    monkeypatch.setattr(sys, "argv", ["main.py", "--sync-only", "--data-provider", "baostock"])
+    monkeypatch.setattr(main_module, "load_dotenv", lambda: False)
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    with (
+        patch.object(main_module, "select_daily_engine") as select,
+        patch.object(main_module, "_run_daily") as run_strategies,
+    ):
+        main_module.main()
+    select.assert_called_once_with(settings, only="baostock")
+    run_strategies.assert_not_called()
+
+
 def test_default_backfill_uses_tickflow_without_touching_the_baostock_db(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("DATA_PROVIDER", raising=False)

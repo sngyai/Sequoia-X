@@ -6,7 +6,7 @@ from time import monotonic
 
 from sequoia_x.core.config import DataProvider, Settings
 from sequoia_x.core.logger import get_logger
-from sequoia_x.data.engine import DataEngine
+from sequoia_x.data.engine import A_SHARE_CLOSE, DataEngine, shanghai_now
 from sequoia_x.data.providers import public_trading_days
 from sequoia_x.data.providers.base import (
     ProviderAccessDenied,
@@ -19,12 +19,22 @@ logger = get_logger(__name__)
 
 
 def select_daily_engine(
-    settings: Settings, target: date, *, only: DataProvider | None = None
+    settings: Settings, target: date | None = None, *, only: DataProvider | None = None
 ) -> DataEngine | None:
-    if target.weekday() >= 5:
+    before_close = False
+    if target is None:
+        now = shanghai_now()
+        before_close = now.time() < A_SHARE_CLOSE
+        target = now.date()
+        if before_close:
+            target -= timedelta(days=1)
+            if target.weekday() >= 5:
+                target -= timedelta(days=target.weekday() - 4)
+    if not before_close and target.weekday() >= 5:
         logger.info("%s 休市，跳过行情任务", target)
         return None
 
+    calendar_start = target - timedelta(days=30) if before_close else target
     sources = settings.provider_order() if only is None else [only]
     overall_deadline = monotonic() + settings.data_run_timeout_seconds
     failures: list[str] = []
@@ -41,7 +51,7 @@ def select_daily_engine(
                 engine = DataEngine(settings, source)
                 if calendar is None:
                     try:
-                        calendar = engine.trading_days(target, target)
+                        calendar = engine.trading_days(calendar_start, target)
                     except ProviderAccessDenied:
                         raise
                     except ProviderError as exc:
@@ -50,11 +60,13 @@ def select_daily_engine(
                     if calendar is None and not calendar_fallback_tried:
                         calendar_fallback_tried = True
                         try:
-                            calendar = public_trading_days(target, target)
+                            calendar = public_trading_days(calendar_start, target)
                         except ProviderError as exc:
                             remaining_provider_time(1)
                             logger.warning("备用交易日历暂不可用：%s", exc)
-                if calendar is not None and target not in calendar:
+                if before_close and calendar:
+                    target = max(calendar)
+                elif calendar is not None and target not in calendar:
                     logger.info("%s 休市，跳过行情任务", target)
                     return None
                 if not engine.has_history(target, 120 if index else 1):
