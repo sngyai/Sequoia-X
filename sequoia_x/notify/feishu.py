@@ -1,12 +1,13 @@
 """飞书通知模块：将选股结果通过 Webhook 推送至飞书群。"""
 
 import json
-from datetime import date
 
 import requests
 
 from sequoia_x.core.config import Settings
 from sequoia_x.core.logger import get_logger
+from sequoia_x.data.engine import DataEngine, shanghai_today
+from sequoia_x.data.providers.baostock import baostock_session
 
 logger = get_logger(__name__)
 
@@ -19,7 +20,9 @@ class FeishuNotifier:
     则 fallback 到 Settings.feishu_webhook_url。
     """
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self, settings: Settings, *, engine: DataEngine | None = None, show_market_source: bool = True
+    ) -> None:
         """
         初始化 FeishuNotifier。
 
@@ -27,33 +30,83 @@ class FeishuNotifier:
             settings: Settings 实例，提供 Webhook URL 配置。
         """
         self.settings = settings
+        self.engine = engine
+        self.show_market_source = show_market_source
 
-    @staticmethod
-    def _to_xueqiu_code(code: str) -> str:
-        """将纯数字代码转为雪球格式：6开头→SH，4/8开头→BJ，其余→SZ。"""
+    def _to_xueqiu_code(self, code: str) -> str:
+        if self.engine is not None:
+            instrument = self.engine.get_instrument(code)
+            if instrument is not None:
+                return f"{instrument.exchange}{code}"
         if code.startswith("6"):
             return f"SH{code}"
-        elif code.startswith(("4", "8")):
+        if code.startswith(("4", "8", "920")):
             return f"BJ{code}"
         return f"SZ{code}"
 
     @staticmethod
-    def _get_stock_names(symbols: list[str]) -> dict[str, str]:
-        """通过 baostock 批量查询股票名称，返回 {code: name} 映射。"""
-        import baostock as bs
-        bs.login()
-        mapping = {}
-        for code in symbols:
-            prefix = "sh" if code.startswith(("6", "9")) else "sz"
-            rs = bs.query_stock_basic(code=f"{prefix}.{code}")
-            while rs.next():
-                row = rs.get_row_data()
-                mapping[code] = row[1]  # 第2个字段是股票名称
-        bs.logout()
-        return mapping
+    def _get_baostock_names(symbols: list[str]) -> dict[str, str]:
+        names: dict[str, str] = {}
+        try:
+            with baostock_session() as bs:
+                for code in symbols:
+                    prefix = "sh" if code.startswith(("6", "9")) else "sz"
+                    result = bs.query_stock_basic(code=f"{prefix}.{code}")
+                    if result.error_code == "0" and result.next():
+                        name = result.get_row_data()[1].strip()
+                        if name:
+                            names[code] = name
+        except Exception as exc:
+            logger.warning("BaoStock 查询股票名称出现异常：%s", exc)
+        return names
+
+    def _get_stock_names(self, symbols: list[str]) -> dict[str, str]:
+        if not symbols:
+            return {}
+
+        names: dict[str, str] = {}
+        if self.engine is not None:
+            for symbol in symbols:
+                instrument = self.engine.get_instrument(symbol)
+                if instrument is not None and instrument.name:
+                    names[symbol] = instrument.name
+        elif self.settings.data_provider == "baostock" and self.show_market_source:
+            names = self._get_baostock_names(symbols)
+        missing = {self._to_xueqiu_code(code).lower(): code for code in symbols if code not in names}
+        if not missing:
+            return names
+
+        logger.info("缺少 %d 只股票的名称，改查新浪行情", len(missing))
+        quote_codes = list(missing)
+        batch_size = 100
+        for start in range(0, len(quote_codes), batch_size):
+            batch = ",".join(quote_codes[start : start + batch_size])
+            try:
+                response = requests.get(
+                    f"https://hq.sinajs.cn/list={batch}",
+                    headers={"Referer": "https://finance.sina.com.cn/"},
+                    timeout=5,
+                )
+                response.raise_for_status()
+            except requests.RequestException as exc:
+                logger.warning("新浪行情查询失败，缺少名称的股票将显示代码：%s", exc)
+                break
+
+            for line in response.content.decode("gb18030", errors="replace").splitlines():
+                key, _, quote = line.strip().partition('="')
+                code = missing.get(key.removeprefix("var hq_str_"))
+                name, comma, _ = quote.partition(",")
+                if code is not None and comma and name.strip():
+                    names[code] = name.strip()
+        return names
 
     def _build_card(self, symbols: list[str], strategy_name: str) -> dict:
-        today = date.today().strftime("%Y-%m-%d")
+        today = shanghai_today()
+        source_line = ""
+        if self.engine is not None and self.show_market_source:
+            if self.engine.trade_date is not None:
+                today = self.engine.trade_date
+            source_line = f"\n**行情源：** {self.engine.source}"
         names = self._get_stock_names(symbols)
 
         links: list[str] = []
@@ -79,7 +132,10 @@ class FeishuNotifier:
                         "tag": "div",
                         "text": {
                             "tag": "lark_md",
-                            "content": f"**日期：** {today}\n**策略：** {strategy_name}\n**选股数量：** {len(symbols)}",
+                            "content": (
+                                f"**日期：** {today}{source_line}\n**策略：** {strategy_name}"
+                                f"\n**选股数量：** {len(symbols)}"
+                            ),
                         },
                     },
                     {"tag": "hr"},
@@ -131,10 +187,10 @@ class FeishuNotifier:
             if resp.status_code != 200 or resp_json.get("code") != 0:
                 logger.error(
                     f"飞书推送失败 [{webhook_key}] "
-                    f"HTTP状态={resp.status_code} 飞书响应={resp.text}"
+                    f"HTTP状态={resp.status_code} 飞书响应码={resp_json.get('code')}"
                 )
             else:
                 logger.info(f"飞书推送成功 [{webhook_key}]，共 {len(symbols)} 只股票")
 
         except requests.RequestException as exc:
-            logger.error(f"飞书推送请求异常 [{webhook_key}]：{exc}")
+            logger.error("飞书推送请求异常 [%s]：%s", webhook_key, type(exc).__name__)

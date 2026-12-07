@@ -5,6 +5,7 @@ requires-python = ">=3.10"
 dependencies = [
     "akshare>=1.10",
     "baostock>=0.9.4",
+    "tickflow>=0.1.26,<0.2",
     "pydantic-settings>=2.0",
     "python-dotenv>=1.0",
     "rich>=13.0",

@@ -1,20 +1,71 @@
 """配置管理模块：通过 pydantic-settings 从环境变量或 .env 文件加载系统配置。"""
 
+from pathlib import Path
+from typing import Literal, get_args
+
+from pydantic import Field, PositiveInt, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+DataProvider = Literal["baostock", "akshare", "tushare", "tickflow"]
+DATA_PROVIDERS = get_args(DataProvider)
+BAOSTOCK_DB_PATH = "data/sequoia_v2.db"
+DEFAULT_DB_PATH = "data/sequoia_v2_tickflow.db"
+
+
 class Settings(BaseSettings):
-    db_path: str = "data/sequoia_v2.db"
+    db_path: str = DEFAULT_DB_PATH
     start_date: str = "2024-01-01"
-    feishu_webhook_url: str  # 必填字段，缺失时抛出 ValidationError
-    strategy_webhooks: dict[str, str] = {}
+    data_provider: DataProvider = "tickflow"
+    data_provider_fallbacks: list[DataProvider] = Field(default_factory=list)
+    data_provider_timeout_seconds: PositiveInt = 240
+    data_run_timeout_seconds: PositiveInt = 600
+    data_min_daily_coverage: float = Field(default=0.9, gt=0, le=1)
+    tushare_token: SecretStr | None = None
+    feishu_webhook_url: str = Field(repr=False)
+    strategy_webhooks: dict[str, str] = Field(default_factory=dict, repr=False)
 
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",  # <--- 加上这一行！让 Pydantic 放行未定义的变量
+        hide_input_in_errors=True,
     )
+
+    @model_validator(mode="after")
+    def validate_data_providers(self) -> "Settings":
+        order = self.provider_order()
+        if len(order) != len(set(order)):
+            raise ValueError("主数据源和备用数据源不得重复")
+        if "tushare" in order:
+            self.require_tushare_token()
+        return self
+
+    def provider_order(self) -> list[DataProvider]:
+        return [self.data_provider, *self.data_provider_fallbacks]
+
+    def require_tushare_token(self) -> str:
+        if self.tushare_token is None or not self.tushare_token.get_secret_value().strip():
+            raise ValueError("启用 Tushare 需要设置 TUSHARE_TOKEN")
+        return self.tushare_token.get_secret_value().strip()
+
+    def database_path(self, provider: DataProvider | None = None) -> str:
+        if provider is None:
+            provider = self.data_provider
+        if provider == self.data_provider and "db_path" in self.model_fields_set:
+            using_old_default = (
+                provider == "tickflow"
+                and "data_provider" not in self.model_fields_set
+                and Path(self.db_path) == Path(BAOSTOCK_DB_PATH)
+            )
+            if not using_old_default:
+                return self.db_path
+        if provider == "baostock":
+            return BAOSTOCK_DB_PATH
+        if provider == "tickflow":
+            return DEFAULT_DB_PATH
+        return f"data/sequoia_v2_{provider}.db"
 
     @classmethod
     def settings_customise_sources(cls, settings_cls, **kwargs):  # type: ignore[override]
