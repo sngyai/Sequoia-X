@@ -370,15 +370,17 @@ class DataEngine:
     def _sync(
         self, instruments: list[Instrument], end_date: date, *, require_today: bool,
         deadline: float | None,
+        fetch_batches: Callable[[list[BarRequest], date], Iterator[list[DailyBar]]] | None = None,
     ) -> int:
         written = 0
+        read_batches = self.provider.iter_daily_bars if fetch_batches is None else fetch_batches
 
         def fetch() -> None:
             nonlocal written
             pending = self._requests(instruments, end_date)
             starts = {item.instrument.symbol: item.start_date for item in pending}
             if pending:
-                for batch in self.provider.iter_daily_bars(pending, end_date):
+                for batch in read_batches(pending, end_date):
                     written += self._write_batch(batch, starts, end_date)
                     if deadline is not None and monotonic() >= deadline:
                         raise ProviderRetriesExhausted(f"{self.source} 取数超过时间预算")
@@ -408,9 +410,22 @@ class DataEngine:
         active = self._active_instruments(instruments, end_date)
         if not active:
             raise ProviderError(f"{self.source} 回填股票列表为空")
-        if not self._requests(active, end_date):
+        pending_count = len(self._requests(active, end_date))
+        logger.info(
+            "%s 回填开始，共 %d 只股票，待更新 %d 只", self.source, len(active), pending_count
+        )
+        if pending_count == 0:
             return 0
-        written = self._sync(active, end_date, require_today=False, deadline=None)
+
+        from sequoia_x.data.providers.baostock import BaoStockProvider
+
+        provider = self.provider
+        fetch_batches = (
+            provider.iter_backfill_bars if isinstance(provider, BaoStockProvider) else None
+        )
+        written = self._sync(
+            active, end_date, require_today=False, deadline=None, fetch_batches=fetch_batches
+        )
         pending = self._requests(active, end_date)
         if not pending:
             return written

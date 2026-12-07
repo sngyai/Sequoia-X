@@ -15,14 +15,20 @@ from time import monotonic
 from types import SimpleNamespace
 
 import baostock as bs
+import baostock.common.contants as bs_constants
 import baostock.common.context as context
 import baostock.util.socketutil as transport
+from baostock.data.resultset import ResultData
+
+from sequoia_x.core.logger import get_logger
 
 from .base import (
-    BarRequest, DailyBar, Instrument, ProviderAccessDenied, ProviderError, remaining_provider_time,
+    BarRequest, DailyBar, Instrument, ProviderAccessDenied, ProviderError, ProviderRetriesExhausted,
+    remaining_provider_time, wait_for_provider,
 )
 
 
+logger = get_logger(__name__)
 _IDLE_TIMEOUT = 10
 _REQUEST_TIMEOUT = 45
 _SESSION_LOCK = Lock()  # SDK 在模块级保存当前连接。
@@ -90,7 +96,7 @@ def _check_result(result, operation):
 def baostock_session():
     with _SESSION_LOCK:
         original = transport.socket
-        logged_in = False
+        clean_exit = False
         try:
             # 仅替换 BaoStock 建连模块引用的工厂，保留其服务器选择逻辑。
             transport.socket = SimpleNamespace(
@@ -98,27 +104,46 @@ def baostock_session():
             )
             try:
                 _check_result(bs.login(), "登录")
-                logged_in = True
             finally:
                 transport.socket = original
             yield bs
+            clean_exit = True
         except _SDK_ERRORS as exc:
             raise ProviderError(f"BaoStock 连接或响应异常（{type(exc).__name__}）") from exc
         finally:
             conn = getattr(context, "default_socket", None)
             try:
-                if logged_in and not (isinstance(conn, _BaoSocket) and conn.failed):
+                if clean_exit and not (isinstance(conn, _BaoSocket) and conn.failed):
                     with suppress(*_SDK_ERRORS):
                         bs.logout()
             finally:
-                if isinstance(conn, _BaoSocket):
-                    conn.close()
-                    context.default_socket = None
+                context.default_socket = None
+                if conn is not None:
+                    with suppress(OSError):
+                        conn.close()
 
 
 def _records(result, operation):
     _check_result(result, operation)
-    while result.next():
+    is_sdk_result = isinstance(result, ResultData)
+    if is_sdk_result and not isinstance(result.data, list):
+        raise ProviderError(f"BaoStock {operation}返回无效的记录列表")
+    while True:
+        expected_page = None
+        if (
+            is_sdk_result
+            and result.cur_row_num == bs_constants.BAOSTOCK_PER_PAGE_COUNT
+            and len(result.data) == bs_constants.BAOSTOCK_PER_PAGE_COUNT
+        ):
+            expected_page = int(result.cur_page_num) + 1
+        more = result.next()
+        if expected_page is not None:
+            # SDK 也会吞掉解压失败。满页后，即使下一页为空，成功响应仍会更新页码。
+            _check_result(result, operation)
+            if str(result.cur_page_num) != str(expected_page) or not isinstance(result.data, list):
+                raise ProviderError(f"BaoStock {operation}第 {expected_page} 页读取不完整")
+        if not more:
+            break
         yield dict(zip(result.fields, result.get_row_data(), strict=True))
     _check_result(result, operation)
     conn = getattr(context, "default_socket", None)
@@ -226,6 +251,65 @@ class BaoStockProvider:
             with baostock_session():
                 for request in history[offset:offset + _RECONNECT_INTERVAL]:
                     yield _bars(request, end_date)
+
+    def iter_backfill_bars(
+        self, requests: list[BarRequest], end_date: date
+    ) -> Iterator[list[DailyBar]]:
+        total = len(requests)
+        processed = empty = attempts = login_failures = 0
+        failed = []
+
+        def report_progress():
+            if processed % 50 == 0 or processed == total:
+                logger.info(
+                    "BaoStock 回填已处理 %d/%d，成功 %d，只返回停牌或空结果 %d，失败 %d",
+                    processed, total, processed - empty - len(failed), empty, len(failed),
+                )
+
+        while processed < total:
+            connected = False
+            try:
+                with baostock_session():
+                    connected = True
+                    login_failures = 0
+                    reconnect_at = min(processed + _RECONNECT_INTERVAL, total)
+                    while processed < reconnect_at:
+                        bars = _bars(requests[processed], end_date)
+                        yield bars
+                        if not any(bar.volume > 0 for bar in bars):
+                            empty += 1
+                        processed += 1
+                        attempts = 0
+                        report_progress()
+            except (ProviderAccessDenied, ProviderRetriesExhausted):
+                raise
+            except ProviderError as exc:
+                request = requests[processed]
+                symbol = request.instrument.symbol
+                attempts += 1
+                if not connected:
+                    login_failures += 1
+                    if login_failures >= 3:
+                        raise ProviderRetriesExhausted(
+                            f"BaoStock 连续 3 次登录失败，回填中断于 {symbol}，已处理 {processed}/{total}"
+                        ) from exc
+                if attempts < 3:
+                    delay = 2 ** attempts
+                    logger.warning("BaoStock %s 回填失败，%d 秒后重试：%s", symbol, delay, exc)
+                    wait_for_provider(delay)
+                else:
+                    failed.append(symbol)
+                    logger.error(
+                        "BaoStock %s 从 %s 至 %s 回填失败：%s",
+                        symbol, request.start_date, end_date, exc,
+                    )
+                    processed += 1
+                    attempts = 0
+                    report_progress()
+        if failed:
+            raise ProviderRetriesExhausted(
+                f"BaoStock 回填失败 {len(failed)} 只，已记录失败区间：{', '.join(failed)}"
+            )
 
     def get_circulating_market_caps(
         self, instruments: list[Instrument], trade_date: date
