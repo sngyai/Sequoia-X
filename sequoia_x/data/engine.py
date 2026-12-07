@@ -1,401 +1,458 @@
-"""数据引擎模块：负责 SQLite 行情数据存储与 baostock 增量同步。"""
+"""SQLite persistence and synchronization for the configured market data source."""
 
+import re
 import sqlite3
+from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+from math import isfinite
 from pathlib import Path
+from time import monotonic, sleep
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from sequoia_x.core.config import Settings
+from sequoia_x.core.config import DataProvider, Settings
 from sequoia_x.core.logger import get_logger
+from sequoia_x.data.providers import create_provider, public_trading_days
+from sequoia_x.data.providers.base import (
+    BarRequest,
+    DailyBar,
+    Instrument,
+    MarketDataProvider,
+    ProviderAccessDenied,
+    ProviderError,
+    ProviderRetriesExhausted,
+    provider_deadline,
+    remaining_provider_time,
+)
 
 logger = get_logger(__name__)
 
-
-_CREATE_TABLE_SQL = """
+_CREATE_DAILY = """
 CREATE TABLE IF NOT EXISTS stock_daily (
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    symbol   TEXT    NOT NULL,
-    date     TEXT    NOT NULL,
-    open     REAL,
-    high     REAL,
-    low      REAL,
-    close    REAL,
-    volume   REAL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    date TEXT NOT NULL,
+    open REAL,
+    high REAL,
+    low REAL,
+    close REAL,
+    volume REAL,
     turnover REAL,
     UNIQUE (symbol, date)
-);
+)
 """
 
-_CREATE_INDEX_SQL = """
-CREATE INDEX IF NOT EXISTS idx_symbol_date ON stock_daily (symbol, date);
+_CREATE_INSTRUMENT = """
+CREATE TABLE IF NOT EXISTS stock_instrument (
+    symbol TEXT PRIMARY KEY,
+    exchange TEXT NOT NULL,
+    name TEXT NOT NULL,
+    listed_on TEXT,
+    delisted_on TEXT
+)
+"""
+
+_UPSERT_BAR = """
+INSERT INTO stock_daily (symbol, date, open, high, low, close, volume, turnover)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (symbol, date) DO UPDATE SET
+    open = excluded.open, high = excluded.high, low = excluded.low,
+    close = excluded.close, volume = excluded.volume, turnover = excluded.turnover
 """
 
 
-class _BackfillSocket:
-    """阻止 baostock 在 EOF 后空转，并保留被库吞掉的接收错误。"""
-
-    def __init__(self, connection):
-        self._connection = connection
-        self.receive_error: OSError | None = None
-
-    def __getattr__(self, name):
-        return getattr(self._connection, name)
-
-    def recv(self, size: int) -> bytes:
-        try:
-            data = self._connection.recv(size)
-            if not data:
-                raise ConnectionError("baostock 行情连接已被对端关闭")
-            return data
-        except OSError as exc:
-            self.receive_error = exc
-            raise
-
-
-def _login_with_eof_guard() -> None:
-    import baostock as bs
-    from baostock.common import context
-    from baostock.util import socketutil
-
-    connect = socketutil.SocketUtil.connect
-
-    def guarded_connect(client, *args, **kwargs):
-        connect(client, *args, **kwargs)
-        if context.default_socket is not None:
-            context.default_socket = _BackfillSocket(context.default_socket)
-
-    # 单线程回填：只在这次 login 中接管 connect，保证登录响应也受保护。
-    socketutil.SocketUtil.connect = guarded_connect
-    try:
-        result = bs.login()
-        connection = getattr(context, "default_socket", None)
-        if connection is not None and connection.receive_error is not None:
-            raise connection.receive_error
-        if result.error_code != "0":
-            raise RuntimeError(result.error_msg)
-    finally:
-        socketutil.SocketUtil.connect = connect
-
-
-def _close_backfill_connection() -> None:
-    from baostock.common import context
-
-    # 超时后的连接可能残留半包，不能再用它发送 logout。
-    connection = getattr(context, "default_socket", None)
-    context.default_socket = None
-    if connection is not None:
-        try:
-            connection.close()
-        except OSError as exc:
-            logger.warning(f"关闭 baostock 连接失败: {exc}")
-
-
-def _bs_fetch_batch(tasks: list) -> list:
-    """多进程 worker：独立 login，批量拉取 baostock 数据。"""
-    import baostock as bs
-    bs.login()
-    results = []
-    for symbol, bs_code, start, end in tasks:
-        rs = bs.query_history_k_data_plus(
-            bs_code,
-            "date,open,high,low,close,volume,amount",
-            start_date=start,
-            end_date=end,
-            frequency="d",
-            adjustflag="1",  # 后复权
-        )
-        if rs.error_code != "0":
-            continue
-        while rs.next():
-            results.append([symbol] + rs.get_row_data())
-    bs.logout()
-    return results
+def shanghai_today() -> date:
+    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
 
 
 class DataEngine:
-    """行情数据引擎，负责 SQLite 存储和 baostock 数据同步。"""
-
-    def __init__(self, settings: Settings) -> None:
-        self.db_path: str = settings.db_path
-        self.start_date: str = settings.start_date
+    def __init__(
+        self,
+        settings: Settings,
+        source: DataProvider | None = None,
+        *,
+        provider: MarketDataProvider | None = None,
+    ) -> None:
+        self.settings = settings
+        self.source = settings.data_provider if source is None else source
+        self.db_path = settings.database_path(self.source)
+        self.start_date = date.fromisoformat(settings.start_date)
+        self.trade_date: date | None = None
+        self._provider = provider
+        self._instruments: dict[str, Instrument] | None = None
         self._init_db()
+
+    @property
+    def provider(self) -> MarketDataProvider:
+        if self._provider is None:
+            self._provider = create_provider(self.source, self.settings)
+        return self._provider
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(_CREATE_TABLE_SQL)
-            conn.execute(_CREATE_INDEX_SQL)
-            conn.commit()
-        logger.info(f"数据库初始化完成：{self.db_path}")
-
-    def _get_last_date(self, symbol: str) -> str | None:
-        with sqlite3.connect(self.db_path) as conn:
-            row = conn.execute(
-                "SELECT MAX(date) FROM stock_daily WHERE symbol = ?",
-                (symbol,),
-            ).fetchone()
-        return row[0] if row and row[0] else None
-
-    def get_ohlcv(self, symbol: str) -> pd.DataFrame:
-        with sqlite3.connect(self.db_path) as conn:
-            df = pd.read_sql(
-                "SELECT * FROM stock_daily WHERE symbol = ? ORDER BY date",
-                conn,
-                params=(symbol,),
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS market_data_source "
+                "(id INTEGER PRIMARY KEY CHECK (id = 1), provider TEXT NOT NULL)"
             )
-        return df
+            marker = conn.execute(
+                "SELECT provider FROM market_data_source WHERE id = 1"
+            ).fetchone()
+            existing_source = marker[0] if marker else self.source
+            if marker is None:
+                has_old_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stock_daily'"
+                ).fetchone()
+                if has_old_table and conn.execute("SELECT 1 FROM stock_daily LIMIT 1").fetchone():
+                    existing_source = "baostock"
+            if existing_source != self.source:
+                raise ProviderError(
+                    f"数据库 {self.db_path} 属于 {existing_source}，"
+                    f"请为 {self.source} 使用独立数据库"
+                )
+            conn.execute(
+                "INSERT OR IGNORE INTO market_data_source (id, provider) VALUES (1, ?)",
+                (self.source,),
+            )
+            conn.execute(_CREATE_DAILY)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_symbol_date ON stock_daily (symbol, date)"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_date ON stock_daily (date)")
+            conn.execute(_CREATE_INSTRUMENT)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS stock_no_trade "
+                "(symbol TEXT NOT NULL, date TEXT NOT NULL, PRIMARY KEY (symbol, date))"
+            )
 
-    @staticmethod
-    def _to_baostock_code(symbol: str) -> str:
-        """将纯数字代码转为 baostock 格式：6/9开头 -> sh，其余 -> sz。"""
-        prefix = "sh" if symbol.startswith(("6", "9")) else "sz"
-        return f"{prefix}.{symbol}"
+    def _get_instruments(self) -> list[Instrument]:
+        if self._instruments is not None:
+            return list(self._instruments.values())
+        by_symbol: dict[str, Instrument] = {}
+        for item in self.provider.list_instruments():
+            if re.fullmatch(r"[0-9]{6}", item.symbol) is None or item.exchange not in {"SH", "SZ", "BJ"}:
+                raise ProviderError(f"无效的行情标识 {item.exchange}.{item.symbol}")
+            existing = by_symbol.get(item.symbol)
+            if existing is not None and existing.exchange != item.exchange:
+                raise ProviderError(f"跨市场股票代码冲突 {item.symbol}")
+            by_symbol[item.symbol] = item
+        if not by_symbol:
+            raise ProviderError("获取的股票列表为空")
 
-    # ── 数据同步 ──
-
-    def sync_today_bulk(self) -> int:
-        """多进程并行通过 baostock 拉取增量数据（后复权），写入 SQLite。"""
-        from datetime import date, timedelta
-        from multiprocessing import Pool
-
-        today_str = date.today().strftime("%Y-%m-%d")
-
-        tasks = []
-        with sqlite3.connect(self.db_path) as conn:
-            rows = conn.execute(
-                "SELECT symbol, MAX(date) FROM stock_daily GROUP BY symbol"
-            ).fetchall()
-
-        if not rows:
-            logger.warning("本地无股票数据，请先执行 --backfill")
-            return 0
-
-        for symbol, last_date in rows:
-            if last_date and last_date >= today_str:
-                continue
-            start = today_str
-            if last_date:
-                start = (date.fromisoformat(last_date) + timedelta(days=1)).strftime("%Y-%m-%d")
-            tasks.append((symbol, self._to_baostock_code(symbol), start, today_str))
-
-        if not tasks:
-            logger.info("所有股票已是最新，无需更新")
-            return 0
-
-        logger.info(f"需要更新 {len(tasks)} 只股票，启动多进程并行拉取...")
-
-        n_workers = min(8, len(tasks))
-        chunks = [tasks[i::n_workers] for i in range(n_workers)]
-
-        with Pool(n_workers) as pool:
-            batch_results = pool.map(_bs_fetch_batch, chunks)
-
-        all_rows = []
-        for batch in batch_results:
-            all_rows.extend(batch)
-
-        if not all_rows:
-            logger.info("无新数据（可能非交易日）")
-            return 0
-
-        df = pd.DataFrame(all_rows, columns=["symbol", "date", "open", "high", "low", "close", "volume", "turnover"])
-        for col in ["open", "high", "low", "close", "volume", "turnover"]:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-        df = df.dropna(subset=["close"])
-        df = df[df["volume"] > 0]
-
-        count = len(df)
-        with sqlite3.connect(self.db_path) as conn:
-            for d in df["date"].unique().tolist():
-                conn.execute("DELETE FROM stock_daily WHERE date = ?", (d,))
-            df.to_sql("stock_daily", conn, if_exists="append", index=False, method="multi", chunksize=500)
-            conn.commit()
-
-        logger.info(f"sync_today_bulk: 写入 {count} 条数据")
-        return count
-
-    def backfill(self, symbols: list[str]) -> None:
-        """通过 baostock 回填历史日 K 线，支持断点续传。
-
-        行情读取超时为 60 秒；单只股票最多尝试 3 次，失败后等待 2s/4s。
-        断连立即退出接收，出错后丢弃旧连接，每 200 只定期重连，每 50 只输出进度。
-        """
-        import time
-        from datetime import date, timedelta
-
-        import baostock as bs
-        from baostock.common import context
-
-        today_str = date.today().strftime("%Y-%m-%d")
-        max_retries = 3
-        reconnect_interval = 200
-        read_timeout = 60.0
-
-        def _login() -> bool:
-            _close_backfill_connection()
-            try:
-                _login_with_eof_guard()
-                context.default_socket.settimeout(read_timeout)
-                return True
-            except Exception as exc:
-                _close_backfill_connection()
-                logger.error(f"baostock 登录失败: {exc}")
-                return False
-
-        logger.info(
-            f"开始回填，共 {len(symbols)} 只股票，行情读取超时 {read_timeout:g}s，"
-            "每 50 只输出进度"
-        )
-        success = 0
-        skipped = 0
-        failed = 0
-        since_reconnect = 0
-
-        try:
-            if not _login():
-                return
-            for i, symbol in enumerate(symbols):
-                if i and i % 50 == 0:
-                    logger.info(
-                        f"已处理 {i}/{len(symbols)}，"
-                        f"成功 {success} 跳过 {skipped} 失败 {failed}"
+        with self._connect() as conn:
+            for symbol, exchange in conn.execute("SELECT symbol, exchange FROM stock_instrument"):
+                current = by_symbol.get(symbol)
+                if current is not None and current.exchange != exchange:
+                    raise ProviderError(f"股票 {symbol} 的交易所与入库记录不一致")
+            conn.executemany(
+                """
+                INSERT INTO stock_instrument (symbol, exchange, name, listed_on, delisted_on)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (symbol) DO UPDATE SET
+                    name = excluded.name, listed_on = excluded.listed_on,
+                    delisted_on = excluded.delisted_on
+                """,
+                [
+                    (
+                        item.symbol, item.exchange, item.name,
+                        item.listed_on.isoformat() if item.listed_on else None,
+                        item.delisted_on.isoformat() if item.delisted_on else None,
                     )
+                    for item in by_symbol.values()
+                ],
+            )
+        self._instruments = by_symbol
+        return list(by_symbol.values())
 
-                last_date = self._get_last_date(symbol)
-                if last_date and last_date >= today_str:
-                    skipped += 1
-                    continue
+    def get_instrument(self, symbol: str) -> Instrument | None:
+        if self._instruments is not None:
+            return self._instruments.get(symbol)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT symbol, exchange, name FROM stock_instrument WHERE symbol = ?", (symbol,)
+            ).fetchone()
+        return Instrument(*row) if row else None
 
-                since_reconnect += 1
-                if since_reconnect >= reconnect_interval:
-                    _close_backfill_connection()
-                    time.sleep(1)
-                    # 定期重连也走单只股票的重试，避免一次登录失败终止回填。
-                    since_reconnect = 0
+    def trading_days(self, start: date, end: date) -> set[date] | None:
+        return self.provider.trading_days(start, end)
 
-                start = last_date or self.start_date
-                if last_date:
-                    start = (date.fromisoformat(last_date) + timedelta(days=1)).strftime("%Y-%m-%d")
-
-                bs_code = self._to_baostock_code(symbol)
-                rows = []
-                query_ok = False
-                for attempt in range(max_retries):
-                    try:
-                        if context.default_socket is None and not _login():
-                            raise RuntimeError("baostock 重连登录失败")
-                        connection = context.default_socket
-                        rs = bs.query_history_k_data_plus(
-                            bs_code,
-                            "date,open,high,low,close,volume,amount",
-                            start_date=start,
-                            end_date=today_str,
-                            frequency="d",
-                            adjustflag="1",  # 后复权
-                        )
-
-                        if rs.error_code != "0":
-                            raise RuntimeError(rs.error_msg)
-
-                        rows = []
-                        while rs.next():
-                            rows.append(rs.get_row_data())
-                        # baostock 分页失败可能只返回 False，不更新 error_code。
-                        if connection.receive_error is not None:
-                            raise connection.receive_error
-                        if rs.error_code != "0":
-                            raise RuntimeError(rs.error_msg)
-                        query_ok = True
-                        break
-
-                    except Exception as exc:
-                        _close_backfill_connection()
-                        if attempt < max_retries - 1:
-                            wait = 2 ** (attempt + 1)
-                            logger.warning(
-                                f"[{symbol}] 第{attempt + 1}次失败: {exc}，{wait}s 后重试"
-                            )
-                            time.sleep(wait)
-                        else:
-                            logger.warning(f"[{symbol}] {max_retries}次重试均失败，跳过")
-
-                if not query_ok:
-                    failed += 1
-                    continue
-
-                if not rows:
-                    skipped += 1
-                    continue
-
-                df = pd.DataFrame(rows, columns=rs.fields)
-                for col in ["open", "high", "low", "close", "volume", "amount"]:
-                    df[col] = pd.to_numeric(df[col], errors="coerce")
-                df = df.dropna(subset=["close"])
-                df = df[df["volume"] > 0]
-
-                if df.empty:
-                    skipped += 1
-                    continue
-
-                df["symbol"] = symbol
-                df = df.rename(columns={"amount": "turnover"})
-                df = df[["symbol", "date", "open", "high", "low", "close", "volume", "turnover"]]
-
-                try:
-                    with sqlite3.connect(self.db_path) as conn:
-                        df.to_sql(
-                            "stock_daily", conn, if_exists="append",
-                            index=False, method="multi", chunksize=500,
-                        )
-                except sqlite3.IntegrityError:
-                    pass
-
-                success += 1
-
-        finally:
-            _close_backfill_connection()
-
-        logger.info(
-            f"已处理 {len(symbols)}/{len(symbols)}，"
-            f"成功 {success} 跳过 {skipped} 失败 {failed}"
-        )
-        logger.info(f"回填完成 — 成功: {success} | 跳过: {skipped} | 失败: {failed}")
-
-    # ── 股票列表 ──
+    def has_history(self, day: date, sessions: int) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT DISTINCT date FROM stock_daily WHERE date <= ? "
+                "ORDER BY date DESC LIMIT 1 OFFSET ?", (day.isoformat(), sessions - 1)
+            ).fetchone() is not None
 
     def get_all_symbols(self) -> list[str]:
-        """通过 baostock 获取全市场 A 股代码列表。"""
-        import baostock as bs
-        from baostock.common import context
-
-        try:
-            _login_with_eof_guard()
-            rs = bs.query_stock_basic(code_name="", code="")
-            if rs.error_code != "0":
-                raise RuntimeError(rs.error_msg)
-            symbols = []
-            while rs.next():
-                row = rs.get_row_data()
-                code = row[0]           # "sh.600000" or "sz.000001"
-                status = row[4]         # "1" = 上市
-                stock_type = row[5]     # "1" = 股票
-                if status == "1" and stock_type == "1":
-                    symbols.append(code.split(".")[1])  # 提取纯数字代码
-            if context.default_socket.receive_error is not None:
-                raise context.default_socket.receive_error
-            if rs.error_code != "0":
-                raise RuntimeError(rs.error_msg)
-            logger.info(f"获取股票列表完成，共 {len(symbols)} 只")
-            return symbols
-        except Exception as e:
-            logger.error(f"获取股票列表失败: {e}")
-            return []
-        finally:
-            _close_backfill_connection()
+        return [item.symbol for item in self._get_instruments()]
 
     def get_local_symbols(self) -> list[str]:
-        with sqlite3.connect(self.db_path) as conn:
-            rows = conn.execute(
-                "SELECT DISTINCT symbol FROM stock_daily"
-            ).fetchall()
-        return [row[0] for row in rows]
+        with self._connect() as conn:
+            if self.trade_date is None:
+                rows = conn.execute("SELECT DISTINCT symbol FROM stock_daily ORDER BY symbol")
+            else:
+                rows = conn.execute(
+                    "SELECT symbol FROM stock_daily WHERE date = ? ORDER BY symbol",
+                    (self.trade_date.isoformat(),),
+                )
+            return [row[0] for row in rows]
+
+    def get_ohlcv(self, symbol: str) -> pd.DataFrame:
+        with self._connect() as conn:
+            if self.trade_date is None:
+                return pd.read_sql(
+                    "SELECT * FROM stock_daily WHERE symbol = ? ORDER BY date",
+                    conn, params=(symbol,),
+                )
+            return pd.read_sql(
+                "SELECT * FROM stock_daily WHERE symbol = ? AND date <= ? ORDER BY date",
+                conn, params=(symbol, self.trade_date.isoformat()),
+            )
+
+    def get_circulating_market_caps(self, symbols: list[str]) -> dict[str, float]:
+        wanted = set(symbols)
+        instruments = [item for item in self._get_instruments() if item.symbol in wanted]
+        trade_date = self.trade_date if self.trade_date is not None else shanghai_today()
+        try:
+            return self.provider.get_circulating_market_caps(instruments, trade_date)
+        except ProviderError as exc:
+            logger.warning("%s 流通市值查询失败，候选保留原顺序：%s", self.source, exc)
+            return {}
+
+    def _requests(self, instruments: list[Instrument], end_date: date) -> list[BarRequest]:
+        with self._connect() as conn:
+            last_dates = dict(
+                conn.execute(
+                    "SELECT symbol, MAX(date) FROM stock_daily WHERE date <= ? GROUP BY symbol",
+                    (end_date.isoformat(),),
+                )
+            )
+        requests = []
+        for item in instruments:
+            start = self.start_date
+            if item.listed_on is not None:
+                start = max(start, item.listed_on)
+            if item.symbol in last_dates:
+                start = max(start, date.fromisoformat(last_dates[item.symbol]) + timedelta(days=1))
+            if start <= end_date:
+                requests.append(BarRequest(item, start))
+        return requests
+
+    def _write_batch(
+        self, bars: list[DailyBar], starts: dict[str, date], end_date: date
+    ) -> int:
+        traded, no_trade = [], []
+        for bar in bars:
+            start = starts.get(bar.symbol)
+            numbers = (bar.open, bar.high, bar.low, bar.close, bar.volume, bar.amount)
+            if start is None or not start <= bar.trade_date <= end_date:
+                raise ProviderError(f"{self.source} 返回请求范围外的行情 {bar.symbol} {bar.trade_date}")
+            if not all(isfinite(v) for v in numbers) or bar.volume < 0 or bar.amount < 0:
+                raise ProviderError(f"{self.source} 返回无效行情 {bar.symbol} {bar.trade_date}")
+            day = bar.trade_date.isoformat()
+            if bar.volume == 0:
+                no_trade.append((bar.symbol, day))
+            elif min(numbers[:4]) <= 0:
+                raise ProviderError(f"{self.source} 返回无效价格 {bar.symbol} {bar.trade_date}")
+            else:
+                traded.append((bar.symbol, day, *numbers))
+        if traded or no_trade:
+            with self._connect() as conn:
+                conn.executemany(_UPSERT_BAR, traded)
+                conn.executemany(
+                    "DELETE FROM stock_no_trade WHERE symbol = ? AND date = ?",
+                    ((row[0], row[1]) for row in traded),
+                )
+                conn.executemany(
+                    "INSERT OR IGNORE INTO stock_no_trade (symbol, date) "
+                    "SELECT ?, ? WHERE NOT EXISTS "
+                    "(SELECT 1 FROM stock_daily WHERE symbol = ? AND date = ?)",
+                    ((symbol, day, symbol, day) for symbol, day in no_trade),
+                )
+        return len(traded)
+
+    def _check_daily_coverage(
+        self, instruments: list[Instrument], day: date, *, allow_all_suspended: bool = False
+    ) -> None:
+        with self._connect() as conn:
+            params = (day.isoformat(), day.isoformat())
+            covered = {
+                row[0] for row in conn.execute(
+                    "SELECT symbol FROM stock_daily WHERE date = ? "
+                    "UNION SELECT symbol FROM stock_no_trade WHERE date = ?", params
+                )
+            }
+            traded = {
+                row[0] for row in conn.execute(
+                    "SELECT symbol FROM stock_daily WHERE date = ?", (day.isoformat(),)
+                )
+            }
+        active = {item.symbol for item in instruments}
+        if not traded.intersection(active) and (
+            not allow_all_suspended or not covered.intersection(active)
+        ):
+            raise ProviderError(f"{self.source} 没有 {day} 的有效成交行情")
+        self._check_exchange_coverage(instruments, covered, "当日行情")
+
+    def _check_exchange_coverage(
+        self, instruments: list[Instrument], covered: set[str], label: str
+    ) -> None:
+        expected = Counter(item.exchange for item in instruments)
+        actual = Counter(item.exchange for item in instruments if item.symbol in covered)
+        for exchange, size in expected.items():
+            if actual[exchange] / size < self.settings.data_min_daily_coverage:
+                raise ProviderError(
+                    f"{self.source} {exchange} {label}覆盖不足 {actual[exchange]}/{size}"
+                )
+
+    def check_history(self, day: date, sessions: int = 121) -> None:
+        with self._connect() as conn:
+            oldest_session = conn.execute(
+                "SELECT DISTINCT date FROM stock_daily WHERE date <= ? "
+                "ORDER BY date DESC LIMIT 1 OFFSET ?", (day.isoformat(), sessions - 1)
+            ).fetchone()
+            if oldest_session is None:
+                raise ProviderError(f"{self.source} 历史不足 {sessions} 个交易日，请先回填")
+            covered = {
+                row[0] for row in conn.execute(
+                    "SELECT symbol FROM stock_daily WHERE date <= ? GROUP BY symbol "
+                    "HAVING COUNT(*) >= ?", (day.isoformat(), sessions)
+                )
+            }
+        oldest = date.fromisoformat(oldest_session[0])
+        seasoned = [
+            item for item in self._active_instruments(self._get_instruments(), day)
+            if item.listed_on is None or item.listed_on <= oldest
+        ]
+        self._check_exchange_coverage(seasoned, covered, "历史日 K")
+
+    @staticmethod
+    def _active_instruments(instruments: list[Instrument], end_date: date) -> list[Instrument]:
+        return [
+            item for item in instruments
+            if (item.listed_on is None or item.listed_on <= end_date)
+            and (item.delisted_on is None or item.delisted_on >= end_date)
+        ]
+
+    def _retry(self, operation: Callable, deadline: float | None = None):
+        for attempt in range(3):
+            if deadline is not None and monotonic() >= deadline:
+                raise ProviderRetriesExhausted(f"{self.source} 取数超过时间预算")
+            try:
+                with provider_deadline(deadline):
+                    result = operation()
+                    remaining_provider_time(1)
+                    return result
+            except (ProviderAccessDenied, ProviderRetriesExhausted):
+                raise
+            except ProviderError as exc:
+                if attempt == 2:
+                    raise
+                logger.warning("%s 取数失败，第 %d 次重试前：%s", self.source, attempt + 1, exc)
+                pause = 2 ** attempt
+                if deadline is not None and monotonic() + pause >= deadline:
+                    raise
+                sleep(pause)
+
+    def _sync(
+        self, instruments: list[Instrument], end_date: date, *, require_today: bool,
+        deadline: float | None,
+        fetch_batches: Callable[[list[BarRequest], date], Iterator[list[DailyBar]]] | None = None,
+    ) -> int:
+        written = 0
+        read_batches = self.provider.iter_daily_bars if fetch_batches is None else fetch_batches
+
+        def fetch() -> None:
+            nonlocal written
+            pending = self._requests(instruments, end_date)
+            starts = {item.instrument.symbol: item.start_date for item in pending}
+            if pending:
+                for batch in read_batches(pending, end_date):
+                    written += self._write_batch(batch, starts, end_date)
+                    if deadline is not None and monotonic() >= deadline:
+                        raise ProviderRetriesExhausted(f"{self.source} 取数超过时间预算")
+            if require_today:
+                self._check_daily_coverage(instruments, end_date)
+
+        self._retry(fetch, deadline)
+        return written
+
+    def sync_today_bulk(self, day: date | None = None, *, deadline: float | None = None) -> int:
+        end_date = day if day is not None else shanghai_today()
+        if deadline is None:
+            deadline = monotonic() + self.settings.data_provider_timeout_seconds
+        instruments = self._active_instruments(
+            self._retry(self._get_instruments, deadline), end_date
+        )
+        written = self._sync(instruments, end_date, require_today=True, deadline=deadline)
+        self.trade_date = end_date
+        return written
+
+    def backfill(self, symbols: list[str] | None = None, day: date | None = None) -> int:
+        end_date = day if day is not None else shanghai_today()
+        instruments = self._retry(self._get_instruments)
+        if symbols is not None:
+            wanted = set(symbols)
+            instruments = [item for item in instruments if item.symbol in wanted]
+        active = self._active_instruments(instruments, end_date)
+        if not active:
+            raise ProviderError(f"{self.source} 回填股票列表为空")
+        pending_count = len(self._requests(active, end_date))
+        logger.info(
+            "%s 回填开始，共 %d 只股票，待更新 %d 只", self.source, len(active), pending_count
+        )
+        if pending_count == 0:
+            return 0
+
+        from sequoia_x.data.providers.baostock import BaoStockProvider
+
+        provider = self.provider
+        fetch_batches = (
+            provider.iter_backfill_bars if isinstance(provider, BaoStockProvider) else None
+        )
+        written = self._sync(
+            active, end_date, require_today=False, deadline=None, fetch_batches=fetch_batches
+        )
+        pending = self._requests(active, end_date)
+        if not pending:
+            return written
+        first_day = min(item.start_date for item in pending)
+        if first_day.weekday() >= 5 and (end_date - first_day).days <= 6 - first_day.weekday():
+            return written
+
+        with self._connect() as conn:
+            current = conn.execute(
+                "SELECT 1 FROM stock_daily WHERE date = ? "
+                "UNION ALL SELECT 1 FROM stock_no_trade WHERE date = ? LIMIT 1",
+                (end_date.isoformat(), end_date.isoformat()),
+            ).fetchone()
+        if current:
+            open_days: set[date] | None = {end_date}
+        else:
+            open_days = self._retry(lambda: self.trading_days(first_day, end_date))
+            if open_days is None:
+                open_days = public_trading_days(first_day, end_date)
+        if open_days is None:
+            raise ProviderError(f"{self.source} 回填未取到 {first_day} 至 {end_date} 的行情")
+        if open_days:
+            latest = max(open_days)
+            try:
+                self._check_daily_coverage(
+                    self._active_instruments(active, latest), latest, allow_all_suspended=True
+                )
+            except ProviderError as exc:
+                raise ProviderError(f"{self.source} 回填未取到完整行情：{exc}") from exc
+        return written

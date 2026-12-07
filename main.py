@@ -1,104 +1,100 @@
-"""Sequoia-X V2 主程序入口。
-
-两种运行模式：
-  python main.py               # 日常模式：8进程增量补数据 + 跑策略 + 飞书推送（2~3分钟）
-  python main.py --backfill    # 回填模式：baostock 拉全市场历史K线（首次/补数据用，约12分钟）
-"""
+"""Sequoia-X V2 market data collection, screening and notification."""
 
 import argparse
 import sys
+from importlib.util import find_spec
+
 from dotenv import load_dotenv
-load_dotenv()
 
-from datetime import date
-
-import socket
-socket.setdefaulttimeout(10.0)
-
-from sequoia_x.core.config import get_settings
+from sequoia_x.core.config import DATA_PROVIDERS, Settings, get_settings
 from sequoia_x.core.logger import get_logger
-from sequoia_x.data.engine import DataEngine
+from sequoia_x.data.engine import DataEngine, shanghai_today
+from sequoia_x.data.providers.base import ProviderError
+from sequoia_x.data.selection import select_daily_engine
 from sequoia_x.notify.feishu import FeishuNotifier
 from sequoia_x.strategy.base import BaseStrategy
 from sequoia_x.strategy.high_tight_flag import HighTightFlagStrategy
 from sequoia_x.strategy.limit_up_shakeout import LimitUpShakeoutStrategy
 from sequoia_x.strategy.ma_volume import MaVolumeStrategy
+from sequoia_x.strategy.private_placement import PrivatePlacementStrategy
+from sequoia_x.strategy.rps_breakout import RpsBreakoutStrategy
 from sequoia_x.strategy.turtle_trade import TurtleTradeStrategy
 from sequoia_x.strategy.uptrend_limit_down import UptrendLimitDownStrategy
-from sequoia_x.strategy.rps_breakout import RpsBreakoutStrategy
-from sequoia_x.strategy.private_placement import PrivatePlacementStrategy
+
+logger = get_logger(__name__)
+
+
+def _notify(strategy: BaseStrategy, notifier: FeishuNotifier) -> None:
+    name = type(strategy).__name__
+    selected = strategy.run()
+    logger.info("%s 选出 %d 只股票", name, len(selected))
+    if selected:
+        notifier.send(symbols=selected, strategy_name=name, webhook_key=strategy.webhook_key)
+
+
+def _run_daily(settings: Settings) -> None:
+    target = shanghai_today()
+    engine = None
+    market_error = None
+    try:
+        engine = select_daily_engine(settings, target)
+    except ProviderError as exc:
+        market_error = exc
+
+    if engine is not None:
+        notifier = FeishuNotifier(settings, engine=engine)
+        for strategy in (
+            MaVolumeStrategy, TurtleTradeStrategy, HighTightFlagStrategy,
+            LimitUpShakeoutStrategy, UptrendLimitDownStrategy, RpsBreakoutStrategy,
+        ):
+            _notify(strategy(engine=engine, settings=settings), notifier)
+
+    _notify(
+        PrivatePlacementStrategy(engine=engine, settings=settings),
+        FeishuNotifier(settings, engine=engine, show_market_source=False),
+    )
+    if market_error is not None:
+        raise market_error
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sequoia-X V2 选股系统")
-    parser.add_argument(
-        "--backfill",
-        action="store_true",
-        help="回填模式：通过 baostock 拉取全市场历史 K 线（约12分钟）",
-    )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--backfill", action="store_true", help="回填指定行情源的历史日 K")
+    modes.add_argument("--sync-only", action="store_true", help="仅更新指定行情源的数据库")
+    parser.add_argument("--data-provider", choices=DATA_PROVIDERS, help="覆盖回填或仅同步时的行情源")
     args = parser.parse_args()
+    if args.data_provider is not None and not (args.backfill or args.sync_only):
+        parser.error("--data-provider 只能和 --backfill 或 --sync-only 一起使用")
 
     try:
-        # 1. 初始化配置
+        load_dotenv()
         settings = get_settings()
-
-        # 2. 初始化日志
-        logger = get_logger(__name__)
         logger.info("Sequoia-X V2 启动")
+        if args.backfill or args.sync_only:
+            source = settings.data_provider if args.data_provider is None else args.data_provider
+            enabled = [source]
+        else:
+            source = settings.data_provider
+            enabled = settings.provider_order()
 
-        # 3. 初始化数据引擎
-        engine = DataEngine(settings)
+        if "tushare" in enabled:
+            settings.require_tushare_token()
+        if "tickflow" in enabled and find_spec("tickflow") is None:
+            raise ValueError("缺少 TickFlow 依赖，请运行 uv sync --locked")
 
         if args.backfill:
-            # ── 回填模式：单线程保守拉历史 K 线，自动多轮重跑 ──
-            logger.info("进入回填模式...")
-            all_symbols = engine.get_all_symbols()
-            engine.backfill(all_symbols)
-            logger.info("Sequoia-X V2 回填模式运行完成")
+            engine = DataEngine(settings, args.data_provider)
+            count = engine.backfill()
+            logger.info("Sequoia-X V2 回填模式运行完成，写入 %d 条行情", count)
+            return
+        if args.sync_only:
+            select_daily_engine(settings, shanghai_today(), only=source)
             return
 
-        # ── 日常模式：单次 API 补今天 + 策略 + 推送 ──
-        logger.info("开始拉取最新快照...")
-        count = engine.sync_today_bulk()
-        logger.info(f"快照同步完成，写入 {count} 只股票")
-
-        # 4. 策略列表（新增策略在此追加即可）
-        strategies: list[BaseStrategy] = [
-            MaVolumeStrategy(engine=engine, settings=settings),
-            TurtleTradeStrategy(engine=engine, settings=settings),
-            HighTightFlagStrategy(engine=engine, settings=settings),
-            LimitUpShakeoutStrategy(engine=engine, settings=settings),
-            UptrendLimitDownStrategy(engine=engine, settings=settings),
-            RpsBreakoutStrategy(engine=engine, settings=settings),
-            PrivatePlacementStrategy(engine=engine, settings=settings),
-        ]
-
-        notifier = FeishuNotifier(settings)
-
-        # 5. 遍历策略，有结果则推送至对应机器人
-        for strategy in strategies:
-            strategy_name = type(strategy).__name__
-            logger.info(f"执行策略：{strategy_name}")
-
-            selected: list[str] = strategy.run()
-            logger.info(f"{strategy_name} 选出 {len(selected)} 只股票")
-
-            if selected:
-                notifier.send(
-                    symbols=selected,
-                    strategy_name=strategy_name,
-                    webhook_key=strategy.webhook_key,
-                )
-            else:
-                logger.info(f"{strategy_name} 无选股结果，跳过推送")
-
+        _run_daily(settings)
     except Exception:
-        try:
-            _logger = get_logger(__name__)
-            _logger.exception("主流程发生未捕获异常，程序终止")
-        except Exception:
-            import traceback
-            traceback.print_exc()
+        logger.exception("主流程发生未捕获异常，程序终止")
         sys.exit(1)
 
     logger.info("Sequoia-X V2 运行完成")

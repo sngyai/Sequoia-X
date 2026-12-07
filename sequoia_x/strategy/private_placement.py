@@ -4,7 +4,9 @@ from datetime import date, timedelta
 
 import pandas as pd
 
+from sequoia_x.core.config import Settings
 from sequoia_x.core.logger import get_logger
+from sequoia_x.data.engine import DataEngine
 from sequoia_x.strategy.base import BaseStrategy
 
 logger = get_logger(__name__)
@@ -22,6 +24,10 @@ class PrivatePlacementStrategy(BaseStrategy):
 
     webhook_key: str = "private_placement"
     _LOOKBACK_DAYS: int = 7  # 回看天数，覆盖一周内的新公告
+
+    def __init__(self, engine: DataEngine | None, settings: Settings) -> None:
+        self.engine = engine
+        self.settings = settings
 
     def run(self) -> list[str]:
         """拉取定增公告，返回近期有定向增发的股票代码列表。"""
