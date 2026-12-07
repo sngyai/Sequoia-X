@@ -52,6 +52,44 @@ class _BackfillSocket:
             raise
 
 
+def _login_with_eof_guard() -> None:
+    import baostock as bs
+    from baostock.common import context
+    from baostock.util import socketutil
+
+    connect = socketutil.SocketUtil.connect
+
+    def guarded_connect(client, *args, **kwargs):
+        connect(client, *args, **kwargs)
+        if context.default_socket is not None:
+            context.default_socket = _BackfillSocket(context.default_socket)
+
+    # 单线程回填：只在这次 login 中接管 connect，保证登录响应也受保护。
+    socketutil.SocketUtil.connect = guarded_connect
+    try:
+        result = bs.login()
+        connection = getattr(context, "default_socket", None)
+        if connection is not None and connection.receive_error is not None:
+            raise connection.receive_error
+        if result.error_code != "0":
+            raise RuntimeError(result.error_msg)
+    finally:
+        socketutil.SocketUtil.connect = connect
+
+
+def _close_backfill_connection() -> None:
+    from baostock.common import context
+
+    # 超时后的连接可能残留半包，不能再用它发送 logout。
+    connection = getattr(context, "default_socket", None)
+    context.default_socket = None
+    if connection is not None:
+        try:
+            connection.close()
+        except OSError as exc:
+            logger.warning(f"关闭 baostock 连接失败: {exc}")
+
+
 def _bs_fetch_batch(tasks: list) -> list:
     """多进程 worker：独立 login，批量拉取 baostock 数据。"""
     import baostock as bs
@@ -193,27 +231,14 @@ class DataEngine:
         reconnect_interval = 200
         read_timeout = 60.0
 
-        def _close_connection() -> None:
-            # 超时后的连接可能残留半包，不能再用它发送 logout。
-            connection = getattr(context, "default_socket", None)
-            context.default_socket = None
-            if connection is not None:
-                try:
-                    connection.close()
-                except OSError as exc:
-                    logger.warning(f"关闭 baostock 连接失败: {exc}")
-
         def _login() -> bool:
-            _close_connection()
+            _close_backfill_connection()
             try:
-                lg = bs.login()
-                if lg.error_code != "0":
-                    raise RuntimeError(lg.error_msg)
+                _login_with_eof_guard()
                 context.default_socket.settimeout(read_timeout)
-                context.default_socket = _BackfillSocket(context.default_socket)
                 return True
             except Exception as exc:
-                _close_connection()
+                _close_backfill_connection()
                 logger.error(f"baostock 登录失败: {exc}")
                 return False
 
@@ -221,15 +246,14 @@ class DataEngine:
             f"开始回填，共 {len(symbols)} 只股票，行情读取超时 {read_timeout:g}s，"
             "每 50 只输出进度"
         )
-        if not _login():
-            return
-
         success = 0
         skipped = 0
         failed = 0
         since_reconnect = 0
 
         try:
+            if not _login():
+                return
             for i, symbol in enumerate(symbols):
                 if i and i % 50 == 0:
                     logger.info(
@@ -244,11 +268,9 @@ class DataEngine:
 
                 since_reconnect += 1
                 if since_reconnect >= reconnect_interval:
-                    _close_connection()
+                    _close_backfill_connection()
                     time.sleep(1)
-                    if not _login():
-                        logger.error("重连失败，终止回填")
-                        return
+                    # 定期重连也走单只股票的重试，避免一次登录失败终止回填。
                     since_reconnect = 0
 
                 start = last_date or self.start_date
@@ -287,7 +309,7 @@ class DataEngine:
                         break
 
                     except Exception as exc:
-                        _close_connection()
+                        _close_backfill_connection()
                         if attempt < max_retries - 1:
                             wait = 2 ** (attempt + 1)
                             logger.warning(
@@ -331,7 +353,7 @@ class DataEngine:
                 success += 1
 
         finally:
-            _close_connection()
+            _close_backfill_connection()
 
         logger.info(
             f"已处理 {len(symbols)}/{len(symbols)}，"
@@ -344,14 +366,13 @@ class DataEngine:
     def get_all_symbols(self) -> list[str]:
         """通过 baostock 获取全市场 A 股代码列表。"""
         import baostock as bs
-
-        lg = bs.login()
-        if lg.error_code != "0":
-            logger.error(f"baostock 登录失败: {lg.error_msg}")
-            return []
+        from baostock.common import context
 
         try:
+            _login_with_eof_guard()
             rs = bs.query_stock_basic(code_name="", code="")
+            if rs.error_code != "0":
+                raise RuntimeError(rs.error_msg)
             symbols = []
             while rs.next():
                 row = rs.get_row_data()
@@ -360,13 +381,17 @@ class DataEngine:
                 stock_type = row[5]     # "1" = 股票
                 if status == "1" and stock_type == "1":
                     symbols.append(code.split(".")[1])  # 提取纯数字代码
+            if context.default_socket.receive_error is not None:
+                raise context.default_socket.receive_error
+            if rs.error_code != "0":
+                raise RuntimeError(rs.error_msg)
             logger.info(f"获取股票列表完成，共 {len(symbols)} 只")
             return symbols
         except Exception as e:
             logger.error(f"获取股票列表失败: {e}")
             return []
         finally:
-            bs.logout()
+            _close_backfill_connection()
 
     def get_local_symbols(self) -> list[str]:
         with sqlite3.connect(self.db_path) as conn:

@@ -38,11 +38,14 @@ def backfill(tmp_path, monkeypatch):
     ))
     connections = []
 
-    def login():
+    def connect(client):
         assert all(connection.close.called for connection in connections)
         connection = Mock()
         connections.append(connection)
         context.default_socket = connection
+
+    def login():
+        socketutil.SocketUtil().connect()
         return SimpleNamespace(error_code="0", error_msg="success")
 
     login_mock = Mock(side_effect=login)
@@ -51,6 +54,7 @@ def backfill(tmp_path, monkeypatch):
     log = Mock()
     sleep = Mock()
     monkeypatch.setattr(context, "default_socket", None, raising=False)
+    monkeypatch.setattr(socketutil.SocketUtil, "connect", connect)
     monkeypatch.setattr(bs, "login", login_mock)
     monkeypatch.setattr(bs, "query_history_k_data_plus", query)
     monkeypatch.setattr(bs, "logout", logout)
@@ -181,6 +185,24 @@ def test_backfill_periodic_reconnect_closes_old_socket(backfill):
     assert all(connection.settimeout.call_args == call(60.0) for connection in backfill.connections)
 
 
+def test_backfill_retries_failed_periodic_login(backfill):
+    login = backfill.login.side_effect
+
+    def fail_second_login():
+        response = login()
+        if backfill.login.call_count == 2:
+            return SimpleNamespace(error_code="1", error_msg="login failed")
+        return response
+
+    backfill.login.side_effect = fail_second_login
+    backfill.engine.backfill([f"{600000 + index}" for index in range(201)])
+
+    assert backfill.query.call_count == 201
+    assert backfill.login.call_count == 3
+    assert backfill.sleep.call_args_list == [call(1), call(2)]
+    assert all(connection.close.called for connection in backfill.connections)
+
+
 def test_backfill_interrupt_closes_socket(backfill):
     backfill.query.side_effect = KeyboardInterrupt
 
@@ -289,3 +311,110 @@ def test_backfill_retries_silent_pagination_failure_without_partial_write(
     assert backfill.engine.get_ohlcv("600000")["date"].tolist() == [ROW[0]]
     assert all(connection.close.called for connection in backfill.connections)
     backfill.sleep.assert_called_once_with(2)
+
+
+@pytest.fixture
+def real_login(monkeypatch):
+    monkeypatch.setattr(context, "default_socket", None, raising=False)
+    monkeypatch.setattr(context, "user_id", "anonymous", raising=False)
+    raw_socket = Mock()
+    monkeypatch.setattr(socketutil, "socket", SimpleNamespace(
+        AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM, socket=raw_socket,
+    ))
+    body = contants.MESSAGE_SPLIT.join(["0", "success", "login", "anonymous"])
+    header = to_message_header(contants.MESSAGE_TYPE_LOGIN_RESPONSE, len(body))
+    return raw_socket, (header + body + "<![CDATA[]]>\n").encode("utf-8")
+
+
+@pytest.mark.parametrize("entry", ["backfill", "get_all_symbols"])
+def test_login_eof_stops_before_query_and_releases_socket(tmp_path, monkeypatch, real_login, entry):
+    factory, _ = real_login
+    raw = factory.return_value
+    raw.recv.side_effect = [b"partial login response", b"", AbortReceiveLoop()]
+    engine = DataEngine(Settings(
+        _env_file=None, db_path=str(tmp_path / "backfill.db"),
+        feishu_webhook_url="https://example.com/not-used",
+    ))
+    logger = Mock()
+    query = Mock(side_effect=AssertionError("cannot query after failed login"))
+    monkeypatch.setattr(engine_module, "logger", logger)
+    monkeypatch.setattr(bs, "query_history_k_data_plus", query)
+    monkeypatch.setattr(bs, "query_stock_basic", query)
+    original_connect = socketutil.SocketUtil.connect
+
+    if entry == "backfill":
+        engine.backfill(["600000"])
+    else:
+        assert engine.get_all_symbols() == []
+
+    assert raw.recv.call_count == 2
+    assert "行情连接已被对端关闭" in logger.error.call_args.args[0]
+    raw.close.assert_called_once_with()
+    query.assert_not_called()
+    assert context.default_socket is None
+    assert socketutil.SocketUtil.connect is original_connect
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_stock_list_does_not_return_partial_results(tmp_path, monkeypatch, real_login, failure):
+    factory, login_response = real_login
+    raw = factory.return_value
+    raw.recv.side_effect = [login_response, b"", AbortReceiveLoop()]
+    engine = DataEngine(Settings(
+        _env_file=None, db_path=str(tmp_path / "backfill.db"),
+        feishu_webhook_url="https://example.com/not-used",
+    ))
+    monkeypatch.setattr(contants, "BAOSTOCK_PER_PAGE_COUNT", 1 if failure else 2)
+    reply = ResultData()
+    reply.error_code = "0"
+    reply.cur_page_num = "1"
+    reply.msg_body = "basic\x01anonymous\x011"
+    reply.msg_type = contants.MESSAGE_TYPE_QUERYSTOCKBASIC_REQUEST
+    reply.data = [["sh.600000", "", "", "", "1", "1"]]
+    monkeypatch.setattr(bs, "query_stock_basic", lambda **kwargs: reply)
+
+    assert engine.get_all_symbols() == ([] if failure else ["600000"])
+    assert raw.recv.call_count == (2 if failure else 1)
+    raw.close.assert_called_once_with()
+    assert context.default_socket is None
+
+
+def test_backfill_retries_after_eof_during_real_relogin(tmp_path, monkeypatch, real_login):
+    factory, login_response = real_login
+    original_connect = socketutil.SocketUtil.connect
+    first, broken, recovered = Mock(), Mock(), Mock()
+    first.recv.side_effect = [login_response, TimeoutError("query timeout")]
+    broken.recv.side_effect = [b"", AbortReceiveLoop()]
+    recovered.recv.side_effect = [login_response]
+    factory.side_effect = [first, broken, recovered]
+    engine = DataEngine(Settings(
+        _env_file=None, db_path=str(tmp_path / "backfill.db"),
+        feishu_webhook_url="https://example.com/not-used",
+    ))
+    query = Mock()
+
+    def query_history(*args, **kwargs):
+        assert socketutil.SocketUtil.connect is original_connect
+        if query.call_count == 1:
+            assert socketutil.send_msg("query") is None
+            return SimpleNamespace(error_code="1", error_msg="query timeout")
+        assert first.close.called and broken.close.called
+        return result([ROW])
+
+    query.side_effect = query_history
+    sleep = Mock()
+    monkeypatch.setattr(bs, "query_history_k_data_plus", query)
+    monkeypatch.setattr("time.sleep", sleep)
+
+    engine.backfill(["600000"])
+
+    assert factory.call_count == 3
+    assert broken.recv.call_count == 1
+    broken.settimeout.assert_not_called()
+    first.settimeout.assert_called_once_with(60.0)
+    recovered.settimeout.assert_called_once_with(60.0)
+    assert query.call_count == 2
+    assert sleep.call_args_list == [call(2), call(4)]
+    assert all(raw.close.call_count == 1 for raw in (first, broken, recovered))
+    assert engine.get_ohlcv("600000")["date"].tolist() == [ROW[0]]
+    assert context.default_socket is None
