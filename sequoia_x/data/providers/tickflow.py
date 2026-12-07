@@ -3,9 +3,14 @@
 import math
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from datetime import time as wall_time
 from zoneinfo import ZoneInfo
+
+import requests
+
+from sequoia_x.core.logger import get_logger
 
 from .base import (
     BarRequest,
@@ -14,16 +19,62 @@ from .base import (
     ProviderAccessDenied,
     ProviderError,
     ProviderRetriesExhausted,
+    parse_listing_date,
     remaining_provider_time,
     wait_for_provider,
 )
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DAY = timedelta(days=1)
+IPO_DATA_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+
+logger = get_logger(__name__)
 
 
 def _midnight(day: date) -> int:
     return int(datetime.combine(day, wall_time.min, tzinfo=SHANGHAI).timestamp() * 1000)
+
+
+def _ipo_listing_dates(tickers: list[str]) -> dict[str, date]:
+    candidates: dict[str, set[date]] = {ticker: set() for ticker in tickers}
+    for offset in range(0, len(tickers), 100):
+        batch = tickers[offset : offset + 100]
+        quoted_tickers = ",".join(f'"{ticker}"' for ticker in batch)
+        try:
+            response = requests.get(
+                IPO_DATA_URL,
+                params={
+                    "reportName": "RPTA_APP_IPOAPPLY",
+                    "columns": "SECUCODE,LISTING_DATE",
+                    "filter": f"(SECUCODE in ({quoted_tickers}))",
+                    "pageSize": 100,
+                    "pageNumber": 1,
+                },
+                timeout=remaining_provider_time(5.0),
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("新股上市日期查询失败（%s）", type(exc).__name__)
+            continue
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            continue
+        result = payload.get("result")
+        if not isinstance(result, dict) or result.get("pages") != 1:
+            continue
+        rows = result.get("data")
+        if not isinstance(rows, list) or result.get("count") != len(rows):
+            continue
+        requested = set(batch)
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            ticker = row.get("SECUCODE")
+            if isinstance(ticker, str) and ticker in requested:
+                listed_on = parse_listing_date(row.get("LISTING_DATE"))
+                if listed_on is not None:
+                    candidates[ticker].add(listed_on)
+    return {ticker: next(iter(dates)) for ticker, dates in candidates.items() if len(dates) == 1}
 
 
 class TickFlowProvider:
@@ -87,13 +138,12 @@ class TickFlowProvider:
                         raise ProviderRetriesExhausted("TickFlow 证券资料返回了无效标的")
                     received.add(ticker)
                     ext = row.get("ext") or {}
-                    listed = ext.get("listing_date")
                     instruments.append(
                         Instrument(
                             code,
                             exchange,
                             row.get("name") or "",
-                            date.fromisoformat(listed) if listed else None,
+                            parse_listing_date(ext.get("listing_date")),
                         )
                     )
                     shares = ext.get("float_shares")
@@ -118,7 +168,20 @@ class TickFlowProvider:
         ):
             raise ProviderError("TickFlow A 股名单不完整")
         self._float_shares.clear()
-        return self._metadata(tickers)
+        instruments = self._metadata(tickers)
+        unknown = {
+            f"{item.symbol}.{item.exchange}": index
+            for index, item in enumerate(instruments)
+            if item.listed_on is None
+        }
+        if unknown:
+            # TickFlow can publish an instrument before listing with a placeholder date.
+            for ticker, listed_on in _ipo_listing_dates(list(unknown)).items():
+                index = unknown.pop(ticker)
+                instruments[index] = replace(instruments[index], listed_on=listed_on)
+            if unknown:
+                logger.warning("TickFlow 本次未查到上市日期：%s", ", ".join(unknown))
+        return instruments
 
     def _window(
         self, stocks: dict[str, BarRequest], start: date, end: date, adjust: str, *, has_next: bool

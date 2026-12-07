@@ -5,6 +5,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from math import isfinite
 from pathlib import Path
@@ -24,6 +25,7 @@ from sequoia_x.data.providers.base import (
     ProviderAccessDenied,
     ProviderError,
     ProviderRetriesExhausted,
+    parse_listing_date,
     provider_deadline,
     remaining_provider_time,
 )
@@ -153,10 +155,19 @@ class DataEngine:
             raise ProviderError("获取的股票列表为空")
 
         with self._connect() as conn:
-            for symbol, exchange in conn.execute("SELECT symbol, exchange FROM stock_instrument"):
+            conn.execute("BEGIN IMMEDIATE")
+            for symbol, exchange, listed_on in conn.execute(
+                "SELECT symbol, exchange, listed_on FROM stock_instrument"
+            ):
                 current = by_symbol.get(symbol)
-                if current is not None and current.exchange != exchange:
+                if current is None:
+                    continue
+                if current.exchange != exchange:
                     raise ProviderError(f"股票 {symbol} 的交易所与入库记录不一致")
+                if self.source == "tickflow" and current.listed_on is None:
+                    confirmed = parse_listing_date(listed_on)
+                    if confirmed is not None:
+                        by_symbol[symbol] = replace(current, listed_on=confirmed)
             conn.executemany(
                 """
                 INSERT INTO stock_instrument (symbol, exchange, name, listed_on, delisted_on)

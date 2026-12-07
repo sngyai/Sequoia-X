@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from time import monotonic
 from unittest.mock import Mock, call
 
@@ -6,6 +6,8 @@ import pandas as pd
 import pytest
 import requests
 
+from sequoia_x.core.config import Settings
+from sequoia_x.data.engine import DataEngine
 from sequoia_x.data.providers.akshare import AkShareProvider
 from sequoia_x.data.providers.base import (
     BarRequest,
@@ -60,6 +62,90 @@ def test_tickflow_universe_with_exchange_names_and_listing_dates():
     provider = TickFlowProvider(client=client)
     assert set(provider.list_instruments()) == {SH, SZ, BJ}
     client.universes.get.assert_called_once_with("CN_Equity_A")
+
+
+@pytest.mark.parametrize("placeholder", ["1970-01-01", None])
+def test_tickflow_backfill_uses_confirmed_ipo_listing_date(tmp_path, monkeypatch, placeholder):
+    listing_day = date(2026, 12, 8)
+    ipo = Instrument("301661", "SZ", "猎奇智能", listing_day)
+    rows = [metadata(SZ), metadata(ipo)]
+    rows[1]["ext"]["listing_date"] = placeholder
+    client = Mock()
+    client.universes.get.return_value = {"symbol_count": 2, "symbols": [r["symbol"] for r in rows]}
+    client.instruments.batch.return_value = rows
+    ipo_midnight = SHANGHAI_MIDNIGHT + 86400000
+
+    def reply(symbols, **params):
+        return {
+            symbol: {**compact_bar(), "timestamp": [params["end_time"]]}
+            for symbol in symbols
+            if symbol == "000001.SZ" or params["end_time"] >= ipo_midnight
+        }
+
+    client.klines.batch.side_effect = reply
+    response = Mock()
+    response.json.return_value = {
+        "success": True,
+        "result": {
+            "pages": 1,
+            "count": 1,
+            "data": [{"SECUCODE": "301661.SZ", "LISTING_DATE": "2026-12-08 00:00:00"}],
+        },
+    }
+    lookup = Mock(return_value=response)
+    monkeypatch.setattr(requests, "get", lookup)
+    settings = Settings(
+        _env_file=None,
+        data_provider="tickflow",
+        feishu_webhook_url="https://example.com/webhook",
+        db_path=str(tmp_path / "tickflow.db"),
+        start_date="2024-01-01",
+        data_min_daily_coverage=1.0,
+    )
+    engine = DataEngine(settings, provider=TickFlowProvider(client=client))
+
+    assert engine.backfill(day=listing_day - timedelta(days=1)) == 3
+    assert engine.get_ohlcv("301661").empty
+    assert all(c.args[0] == ["000001.SZ"] for c in client.klines.batch.call_args_list)
+    assert lookup.call_args.kwargs["params"]["filter"] == '(SECUCODE in ("301661.SZ"))'
+    lookup.side_effect = requests.Timeout
+    resumed = DataEngine(settings, provider=TickFlowProvider(client=client))
+    assert resumed.backfill(day=listing_day - timedelta(days=1)) == 0
+    assert resumed.get_instrument("301661") == ipo
+    assert resumed.backfill(day=listing_day) == 2
+    assert client.klines.batch.call_args.kwargs["start_time"] == ipo_midnight
+    assert resumed.get_ohlcv("301661")["date"].tolist() == ["2026-12-08"]
+
+
+@pytest.mark.parametrize("lookup_fails", [False, True])
+def test_tickflow_keeps_unverified_listing_date_unknown(monkeypatch, lookup_fails):
+    stock = Instrument("301639", "SZ", "新股")
+    client = Mock()
+    client.universes.get.return_value = {"symbol_count": 1, "symbols": ["301639.SZ"]}
+    client.instruments.batch.return_value = [
+        {
+            "symbol": "301639.SZ", "code": stock.symbol, "exchange": stock.exchange,
+            "name": stock.name, "ext": {"listing_date": "1970-01-01"},
+        },
+    ]
+    response = Mock()
+    response.json.return_value = {
+        "success": True,
+        "result": {
+            "pages": 1,
+            "count": 2,
+            "data": [
+                {"SECUCODE": "301639.SZ", "LISTING_DATE": None},
+                {"SECUCODE": "301639.SH", "LISTING_DATE": "2026-12-08 00:00:00"},
+            ],
+        },
+    }
+    monkeypatch.setattr(
+        requests, "get",
+        Mock(return_value=response, side_effect=requests.Timeout if lookup_fails else None),
+    )
+
+    assert TickFlowProvider(client=client).list_instruments() == [stock]
 
 
 def test_tickflow_back_adjusted_bars_shanghai_day_and_share_volume():

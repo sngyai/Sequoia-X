@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from time import monotonic, sleep
 from typing import Protocol
 
@@ -52,6 +52,17 @@ def wait_for_provider(seconds: float) -> None:
     if remaining_provider_time(seconds) < seconds:
         raise ProviderRetriesExhausted("等待或退避将超过行情源的时间预算")
     sleep(seconds)
+
+
+def parse_listing_date(value: object) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        listed_on = datetime.fromisoformat(value).date()
+    except ValueError:
+        return None
+    # Some upstreams use the Unix epoch as a placeholder.
+    return listed_on if listed_on > date(1970, 1, 1) else None
 
 
 @dataclass(frozen=True)
