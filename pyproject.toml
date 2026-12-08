@@ -13,6 +13,10 @@ dependencies = [
     "requests>=2.31",
 ]
 
+[tool.setuptools.packages.find]
+include = ["sequoia_x*"]
+exclude = ["data*", "logs*"]
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",

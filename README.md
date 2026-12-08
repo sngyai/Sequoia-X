@@ -101,6 +101,28 @@ python main.py
 
 ---
 
+## Docker Compose 部署
+
+Docker Compose 在北京时间周一至周五 19:15 执行日常任务。容器使用 `linux/amd64`，因为锁定的 AkShare 依赖需要 x86-64。Apple Silicon 和其他 ARM 主机需要 Docker 的 amd64 模拟支持。
+
+首次部署先复制 `.env.example` 为 `.env`，填好行情源和飞书配置，并注释未使用的策略 Webhook 占位项。
+
+从宿主机 cron 迁移时，先停用旧的定时任务并等待正在运行的任务退出，再复用或迁移 `./data` 下各数据源的 SQLite 文件。自定义主库路径时，可在 `.env` 中设置 `DB_PATH=/app/data/custom.db`。
+
+```bash
+docker compose build
+# 主源还没有历史数据时执行
+docker compose run --rm --no-deps a-stock python main.py --backfill
+# 以 BaoStock 为例，已配置的备用源缺历史时也要单独回填
+docker compose run --rm --no-deps a-stock python main.py --backfill --data-provider baostock
+docker compose up -d
+docker compose logs -f a-stock
+```
+
+已有完整历史数据的库可跳过对应的回填。修改 `.env` 后，重新执行 `docker compose up -d` 应用新配置。
+
+---
+
 ## 目录结构 | Project Structure
 
 ```

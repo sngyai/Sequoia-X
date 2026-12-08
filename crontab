@@ -1,0 +1,1 @@
+15 19 * * 1-5 /app/.venv/bin/python /app/main.py
