@@ -156,8 +156,12 @@ class DataEngine:
     def _get_instruments(self) -> list[Instrument]:
         if self._instruments is not None:
             return list(self._instruments.values())
+        from sequoia_x.data.providers.tickflow import TickFlowProvider
+
+        provider = self.provider
+        is_tickflow_provider = isinstance(provider, TickFlowProvider)
         by_symbol: dict[str, Instrument] = {}
-        for item in self.provider.list_instruments():
+        for item in provider.list_instruments():
             if re.fullmatch(r"[0-9]{6}", item.symbol) is None or item.exchange not in {"SH", "SZ", "BJ"}:
                 raise ProviderError(f"无效的行情标识 {item.exchange}.{item.symbol}")
             existing = by_symbol.get(item.symbol)
@@ -177,10 +181,25 @@ class DataEngine:
                     continue
                 if current.exchange != exchange:
                     raise ProviderError(f"股票 {symbol} 的交易所与入库记录不一致")
-                if self.source == "tickflow" and current.listed_on is None:
+                if is_tickflow_provider and current.listed_on is None:
                     confirmed = parse_listing_date(listed_on)
                     if confirmed is not None:
                         by_symbol[symbol] = replace(current, listed_on=confirmed)
+            if is_tickflow_provider:
+                unknown_listing = sorted(
+                    f"{item.symbol}.{item.exchange}"
+                    for item in by_symbol.values()
+                    if item.listed_on is None
+                )
+                if unknown_listing:
+                    logger.warning(
+                        "TickFlow 暂跳过上市日期未知的标的：%s", ", ".join(unknown_listing)
+                    )
+                    by_symbol = {
+                        symbol: item
+                        for symbol, item in by_symbol.items()
+                        if item.listed_on is not None
+                    }
             conn.executemany(
                 """
                 INSERT INTO stock_instrument (symbol, exchange, name, listed_on, delisted_on)
@@ -198,6 +217,8 @@ class DataEngine:
                     for item in by_symbol.values()
                 ],
             )
+        if is_tickflow_provider and not by_symbol:
+            raise ProviderError("TickFlow 没有可用的已上市标的")
         self._instruments = by_symbol
         return list(by_symbol.values())
 

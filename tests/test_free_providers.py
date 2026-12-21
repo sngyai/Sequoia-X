@@ -148,6 +148,45 @@ def test_tickflow_keeps_unverified_listing_date_unknown(monkeypatch, lookup_fail
     assert TickFlowProvider(client=client).list_instruments() == [stock]
 
 
+def test_tickflow_daily_sync_skips_unverified_listing(monkeypatch, tmp_path):
+    unknown = Instrument("301639", "SZ", "新股")
+    client = Mock()
+    client.universes.get.return_value = {
+        "symbol_count": 2,
+        "symbols": ["000001.SZ", "301639.SZ"],
+    }
+    client.instruments.batch.return_value = [
+        metadata(SZ),
+        {
+            "symbol": "301639.SZ", "code": unknown.symbol, "exchange": unknown.exchange,
+            "name": unknown.name, "ext": {"listing_date": "1970-01-01"},
+        },
+    ]
+    response = Mock()
+    response.json.return_value = {
+        "success": True,
+        "result": {
+            "pages": 1,
+            "count": 1,
+            "data": [{"SECUCODE": "301639.SZ", "LISTING_DATE": None}],
+        },
+    }
+    monkeypatch.setattr(requests, "get", Mock(return_value=response))
+    client.klines.batch.return_value = {"000001.SZ": compact_bar()}
+    settings = Settings(
+        _env_file=None,
+        data_provider="tickflow",
+        feishu_webhook_url="https://example.com/webhook",
+        db_path=str(tmp_path / "tickflow.db"),
+        start_date=DAY.isoformat(),
+        data_min_daily_coverage=1.0,
+    )
+    engine = DataEngine(settings, provider=TickFlowProvider(client=client))
+
+    assert engine.sync_today_bulk(DAY) == 1
+    assert client.klines.batch.call_args.args[0] == ["000001.SZ"]
+
+
 def test_tickflow_back_adjusted_bars_shanghai_day_and_share_volume():
     client = Mock()
     client.klines.batch.return_value = {
