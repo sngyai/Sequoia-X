@@ -114,3 +114,19 @@ def test_invalid_provider_configuration_is_rejected(configuration) -> None:
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None, feishu_webhook_url="https://example.invalid", **configuration)
+
+
+def test_example_env_uses_default_webhook_for_all_strategies(monkeypatch) -> None:
+    from pathlib import Path
+
+    from dotenv import load_dotenv
+
+    from sequoia_x.core.config import Settings
+
+    monkeypatch.setattr(os, "environ", {})
+    monkeypatch.setenv("FEISHU_WEBHOOK_URL", "https://example.com/default")
+    assert load_dotenv(Path(__file__).resolve().parents[1] / ".env.example")
+
+    settings = Settings(_env_file=None)
+    assert settings.strategy_webhooks == {}
+    assert settings.get_webhook_url("ma_volume") == "https://example.com/default"
