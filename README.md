@@ -58,7 +58,7 @@ pip install .
 
 ```bash
 cp .env.example .env
-# 填写飞书 Webhook URL，再按需修改 DATA_PROVIDER
+# 填写 FEISHU_WEBHOOK_URL，再按需修改 DATA_PROVIDER
 ```
 
 | 行情源 | 设置 |
@@ -105,7 +105,7 @@ python main.py
 
 Docker Compose 在北京时间周一至周五 19:15 执行日常任务。容器使用 `linux/amd64`，因为锁定的 AkShare 依赖需要 x86-64。Apple Silicon 和其他 ARM 主机需要 Docker 的 amd64 模拟支持。
 
-首次部署先复制 `.env.example` 为 `.env`，填好行情源和飞书配置，并注释未使用的策略 Webhook 占位项。
+首次部署先复制 `.env.example` 为 `.env`，填好行情源和默认飞书地址 `FEISHU_WEBHOOK_URL`。仅在策略需要独立机器人时，取消对应 `STRATEGY_WEBHOOK_*` 行的注释并填写实际地址。
 
 从宿主机 cron 迁移时，先停用旧的定时任务并等待正在运行的任务退出，再复用或迁移 `./data` 下各数据源的 SQLite 文件。自定义主库路径时，可在 `.env` 中设置 `DB_PATH=/app/data/custom.db`。
 
